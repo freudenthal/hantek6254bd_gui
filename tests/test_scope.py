@@ -1,0 +1,349 @@
+"""Device layer tests with a fake USB device. They need no scope (invariant I-03).
+
+The expected command lists are written out by hand from bench_driver.py of hantek6254bd-mac
+at commit f5476978 (references/hantek6254bd-mac.md sections 44 to 52).
+"""
+
+import struct
+
+import pytest
+
+from fake_usb import finder_for, scope_device
+from hantek6254.device import CaptureError, Scope, Settings, SettingsError, Trigger
+from hantek6254.device.scope import calibration_midpoint, start_address, trigger_index
+from hantek6254.usb import Transport
+
+
+def spi_adc(register, value):
+    return struct.pack("<BBBHBBB", 8, 0, 0, value, register, 4, 0)
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def __call__(self):
+        return self.now
+
+
+def make_scope(dev=None):
+    dev = dev or scope_device()
+    clock = Clock()
+    transport = Transport(backend=object(), finder=finder_for(dev), sleep=clock.sleep)
+    return Scope(transport, sleep=clock.sleep, clock=clock), dev, clock
+
+
+def writes(dev, start=0):
+    return [e[2] for e in dev.log[start:] if e[0] == "write"]
+
+
+def opened():
+    scope, dev, clock = make_scope()
+    scope.open()
+    return scope, dev, clock
+
+
+def table_words(dev):
+    return struct.unpack("<577H", dev.ctrl_replies[(0xA2, 0x1600)])
+
+
+def midpoint(words, base):
+    return round((words[base] + words[base + 1]) / 2)
+
+
+# Section 46: initialize_frontend().
+DEFAULT_ROUTE = [spi_adc(0x3A, 0x0810), spi_adc(0x3B, 0x0204), spi_adc(0x0F, 0),
+                 spi_adc(0x31, 0x0204), spi_adc(0x2A, 0x5550)]
+WINDOW_INIT = struct.pack("<BBIHIH", 0x10, 0, 214828, 0, 205600, 0)
+EXPECTED_INIT = (
+    [struct.pack("<HIH", 0x0B, 100_000_000, 3), spi_adc(0x55, 63), WINDOW_INIT]
+    + DEFAULT_ROUTE
+    + [struct.pack("<HI", 0x0F, 99), WINDOW_INIT,
+       bytes([8, 0, 0x36, 0x36, 0x36, 0x36, 1, 0]), bytes([8, 0, 6, 6, 6, 6, 1, 1])]
+    + DEFAULT_ROUTE
+    + [bytes([0x12, 0, 0x3D, 0, 0, 0])] * 2
+    + [bytes([0, 0, 0x01, 0x62]), bytes([1, 0, 0x64, 0x70]), bytes([2, 0, 0x80, 0x69]),
+       bytes([4, 0, 0xD9, 0x72]),
+       struct.pack("<H4H16x", 0x1E, 1024, 1024, 1024, 1024),
+       bytes([7, 0] + [132, 132, 124, 124] * 4 + [128] * 8),
+       bytes([0x11, 0, 0, 0, 0, 0])]
+)
+
+
+def test_open_runs_startup_calibration_and_frontend_init():
+    scope, dev, clock = opened()
+    log = dev.log
+    calib = log.index(("ctrl_in", 0xA2, 0x1600, 0, 1154))
+    assert ("ctrl_in", 0xA2, 0x15E0, 0, 8) in log[:calib]
+    assert writes(dev, calib) == EXPECTED_INIT
+    # Wake delays (4), then ADC 3 ms delays, the relay 4 ms and 50 ms delays.
+    assert clock.sleeps[:4] == [0.002, 0.002, 0.002, 0.015]
+    assert 0.004 in clock.sleeps and 0.05 in clock.sleeps
+    assert len(scope.calibration) == 577
+
+
+def test_open_rejects_bad_signature_and_closes():
+    dev = scope_device()
+    dev.ctrl_replies[(0xA2, 0x1600)] = bytes(1154)
+    scope, dev, _ = make_scope(dev)
+    with pytest.raises(CaptureError, match="signature"):
+        scope.open()
+    assert not scope.transport.is_open
+
+
+def test_apply_four_channels_1v_dc_1msps():
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    rate = scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1_000_000, 4096, (0, 1, 2, 3)))
+    assert rate == 1_000_000
+    w = table_words(dev)
+    expected = [
+        spi_adc(0x55, 63), spi_adc(0x3A, 0x0810), spi_adc(0x3B, 0x0204), spi_adc(0x0F, 0),
+        spi_adc(0x31, 0x0204),
+        bytes([8, 0, 0x36, 0x36, 0x36, 0x36, 1, 0]), bytes([8, 0, 6, 6, 6, 6, 1, 1]),
+        spi_adc(0x2A, 0),
+    ] + [struct.pack("<BBH", cmd, 0, midpoint(w, ch * 144 + 96 + 4))
+         for ch, cmd in enumerate((0, 1, 2, 4))] + [
+        struct.pack("<BBI", 0x0F, 0, 124),
+        struct.pack("<BBIHIH", 0x10, 0, 393228, 0, 384000, 0),
+    ]
+    assert writes(dev, n) == expected
+
+
+def test_apply_one_channel_1gsps_full_memory():
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    rate = scope.apply(Settings((0.05, 1.0, 1.0, 1.0), ("DC", "AC", "AC", "AC"),
+                                1e9, 65536, (0,)))
+    assert rate == 1e9
+    w = table_words(dev)
+    expected = [
+        spi_adc(0x55, 25), spi_adc(0x3A, 0x1010), spi_adc(0x3B, 0x1010), spi_adc(0x0F, 0),
+        spi_adc(0x31, 0x0001),
+        bytes([8, 0, 0x2E, 0x32, 0x32, 0x32, 1, 0]), bytes([8, 0, 6, 2, 2, 2, 1, 1]),
+        spi_adc(0x2B, 0x222),
+        struct.pack("<BBH", 0, 0, midpoint(w, 60)),
+        struct.pack("<BBH", 1, 0, midpoint(w, 144 + 96)),
+        struct.pack("<BBH", 2, 0, midpoint(w, 288 + 96)),
+        struct.pack("<BBH", 4, 0, midpoint(w, 432 + 96)),
+        struct.pack("<BBI", 0x0F, 0, 0),
+        struct.pack("<BBIHIH", 0x10, 0, 13452, 0, 4096, 0),
+    ]
+    assert writes(dev, n) == expected
+
+
+def test_apply_two_channels_route_and_gain_order():
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    scope.apply(Settings((1.0, 0.2, 1.0, 0.01), ("DC",) * 4, 5e8, 4096, (1, 3)))
+    out = writes(dev, n)
+    # Lanes: CH2 then CH4 (mux bits 3 and 1), two ADC inputs each.
+    assert out[:5] == [spi_adc(0x55, 48), spi_adc(0x3A, 0x0808), spi_adc(0x3B, 0x0202),
+                       spi_adc(0x0F, 0), spi_adc(0x31, 0x0102)]
+    # Gain codes: CH2 0.2 V -> 5 in lane 0, CH4 0.01 V -> 7 in lane 1.
+    assert out[7] == spi_adc(0x2B, 0x575)
+    assert out[-2] == struct.pack("<BBI", 0x0F, 0, 0)
+
+
+def test_apply_three_channels_repeats_last_in_fourth_lane():
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 2, 3)))
+    out = writes(dev, n)
+    assert out[1:3] == [spi_adc(0x3A, 16 | 4 << 8), spi_adc(0x3B, 2 | 2 << 8)]
+    assert scope.lanes == 4
+
+
+def test_apply_same_settings_sends_nothing():
+    scope, dev, _ = opened()
+    s = Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3))
+    scope.apply(s)
+    n = len(dev.log)
+    scope.apply(s)
+    assert dev.log[n:] == []
+
+
+def test_apply_rate_change_sends_only_divider_and_window():
+    scope, dev, _ = opened()
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3)))
+    n = len(dev.log)
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 2.5e6, 4096, (0, 1, 2, 3)))
+    assert [w[0] for w in writes(dev, n)] == [0x0F, 0x10]
+
+
+@pytest.mark.parametrize("settings", [
+    Settings(channels=()),
+    Settings(channels=(1, 0)),
+    Settings(channels=(0, 0)),
+    Settings(channels=(4,)),
+    Settings(ranges=(0.3, 1.0, 1.0, 1.0)),
+    Settings(ranges=(1.0, 1.0, 1.0)),
+    Settings(coupling=("GND", "DC", "DC", "DC")),
+    Settings(depth=65536, channels=(0, 1)),
+    Settings(depth=5000),
+    Settings(rate=0),
+])
+def test_invalid_settings_raise(settings):
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    with pytest.raises(SettingsError):
+        scope.apply(settings)
+    assert dev.log[n:] == []
+
+
+def test_arm_sends_trigger_then_only_arm_when_unchanged():
+    scope, dev, _ = opened()
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3)))
+    n = len(dev.log)
+    trig = Trigger(source=2, falling=True, level=140.4, auto=False)
+    scope.arm(trig)
+    assert writes(dev, n) == [
+        bytes([0x12, 0, 0x3D, 0, 0, 2]),
+        bytes([0x11, 0, 0, 1, 0, 0]),
+        bytes([7, 0] + [143, 143, 137, 137] * 4 + [140] * 8),
+        bytes([3, 0, 0, 0]),
+    ]
+    n = len(dev.log)
+    scope.arm(trig)
+    assert writes(dev, n) == [bytes([3, 0, 0, 0])]
+
+
+def test_arm_one_lane_interleave_and_level_clamp():
+    scope, dev, _ = opened()
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
+    n = len(dev.log)
+    scope.arm(Trigger(source=0, level=300, auto=True))
+    assert writes(dev, n) == [
+        bytes([0x12, 0, 0x04, 0, 3, 0]),
+        bytes([0x11, 0, 0, 0, 0, 0]),
+        bytes([7, 0] + [255, 255, 252, 252] * 4 + [255] * 8),
+        bytes([3, 0, 1, 0]),
+    ]
+
+
+def test_arm_rejects_disabled_source_and_needs_apply():
+    scope, dev, _ = opened()
+    with pytest.raises(CaptureError):
+        scope.arm(Trigger())
+    scope.apply(Settings(channels=(0, 1)))
+    with pytest.raises(SettingsError):
+        scope.arm(Trigger(source=3))
+
+
+def armed(trig=Trigger(source=0, level=150, auto=False), channels=(0, 1, 2, 3), depth=4096):
+    scope, dev, clock = opened()
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, depth, channels))
+    scope.arm(trig)
+    return scope, dev, clock
+
+
+def test_poll_not_ready_returns_none():
+    scope, dev, _ = armed()
+    dev.bulk_replies.append(b"\x00")
+    n = len(dev.log)
+    assert scope.poll() is None
+    assert writes(dev, n) == [bytes([6, 0])]
+
+
+def test_poll_triggered_reads_and_splits_frame():
+    scope, dev, _ = armed()
+    data = bytes(i % 251 for i in range(16384))
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0xB000, 5), data])
+    n = len(dev.log)
+    frame = scope.poll()
+    assert writes(dev, n) == [bytes([6, 0]), bytes([0x0D, 0]),
+                              struct.pack("<BBH", 0x0E, 0, 0x7000), bytes([5, 0, 0, 32])]
+    assert dev.log[-2] == ("ctrl_in", 0xB2, 0, 0, 10)
+    assert dev.log[-1] == ("read", 0x86, 16384)
+    assert frame.triggered and frame.start_address == 0x7000
+    assert frame.trigger_index == 2048 + 2 + 0 - 0
+    assert frame.data == tuple(data[i::4] for i in range(4))
+    assert frame.channels == (0, 1, 2, 3) and frame.depth == 4096
+
+
+def test_poll_three_channels_drops_fourth_lane():
+    scope, dev, _ = armed(channels=(0, 1, 3))
+    data = bytes(i % 4 for i in range(16384))
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0xB000, 7), data])
+    frame = scope.poll()
+    assert frame.data == (bytes(4096), bytes([1]) * 4096, bytes([2]) * 4096)
+
+
+def test_poll_auto_timeout_uses_end_address():
+    scope, dev, _ = armed(Trigger(source=0, auto=True))
+    dev.bulk_replies.extend([b"\x02", struct.pack("<HHB", 0x1234, 0x2000, 0), bytes(16384)])
+    frame = scope.poll()
+    assert not frame.triggered and frame.trigger_index is None
+    assert frame.start_address == 0xE000
+
+
+def test_poll_normal_without_edge_raises():
+    scope, dev, _ = armed()
+    dev.bulk_replies.append(b"\x02")
+    with pytest.raises(CaptureError, match="no edge"):
+        scope.poll()
+
+
+def test_poll_trigger_index_outside_record_raises():
+    # Full memory: the start is the end address. A trigger address just before the end puts
+    # the index past the record.
+    scope, dev, _ = armed(channels=(0,), depth=65536)
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x2FFF, 0x3000, 0), bytes(65536)])
+    with pytest.raises(CaptureError, match="outside"):
+        scope.poll()
+
+
+def test_poll_short_record_raises():
+    scope, dev, _ = armed()
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0xB000, 5), bytes(100)])
+    with pytest.raises(CaptureError, match="Incomplete record"):
+        scope.poll()
+
+
+def test_poll_needs_arm():
+    scope, dev, _ = opened()
+    scope.apply(Settings())
+    with pytest.raises(CaptureError):
+        scope.poll()
+
+
+def test_capture_polls_until_ready():
+    scope, dev, clock = opened()
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3)))
+    dev.bulk_replies.extend([b"\x00", b"\x00", b"\x03",
+                             struct.pack("<HHB", 0x9000, 0xB000, 5), bytes(16384)])
+    n = len(clock.sleeps)
+    frame = scope.capture(Trigger(source=0, level=150, auto=False))
+    assert frame.triggered
+    assert clock.sleeps[n:] == [0.006, 0.006]
+
+
+def test_capture_timeout_raises():
+    scope, dev, clock = opened()
+    scope.apply(Settings())
+    for _ in range(1000):
+        dev.bulk_replies.append(b"\x00")
+    with pytest.raises(CaptureError, match="No frame"):
+        scope.capture(Trigger(), timeout=0.05)
+
+
+def test_formulas():
+    assert start_address(0x1000, 0x5000, 0x4000, True) == 0xF000
+    assert start_address(0x1000, 0x5000, 0x10000, True) == 0x5000
+    assert start_address(0x1000, 0x5000, 0x4000, False) == 0x1000
+    # 4 lanes, 250 MSa/s: group 2, delay round(142e-9 * 250e6) = 36 samples.
+    assert trigger_index(0x9000, 0x7000, 6, 4, 250e6) == 2048 + 2 + 1 - 36
+    # 1 lane: group 8.
+    assert trigger_index(0x8000, 0x0000, 0, 1, 1e6) == 0x8000 + 8 + 7
+
+
+def test_calibration_midpoint_blocks():
+    words = list(range(577))
+    assert calibration_midpoint(words, 0, 0.002, 4) == round((64 + 65) / 2)
+    assert calibration_midpoint(words, 1, 0.5, 2) == round((144 + 98 + 144 + 99) / 2)
+    assert calibration_midpoint(words, 3, 10.0, 1) == round((432 + 132 + 432 + 133) / 2)

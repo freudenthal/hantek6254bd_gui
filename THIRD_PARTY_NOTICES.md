@@ -8,7 +8,8 @@ license. The license texts are copied from the upstream repositories without cha
 * Source: https://github.com/ftjn740/hantek6254bd-mac
 * Commit used as reference: f5476978b003fc082078b72438d61d612e4c974b (2026-11-26)
 * License: MIT
-* Adapted in: `src/hantek6254/usb/transport.py` (from `usb_transport.py`).
+* Adapted in: `src/hantek6254/usb/transport.py` (from `usb_transport.py`),
+  `src/hantek6254/device/timing.py` and `src/hantek6254/device/scope.py` (from `bench_driver.py`).
 
 ```
 MIT License
