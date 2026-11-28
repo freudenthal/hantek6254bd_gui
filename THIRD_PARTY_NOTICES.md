@@ -8,6 +8,7 @@ license. The license texts are copied from the upstream repositories without cha
 * Source: https://github.com/ftjn740/hantek6254bd-mac
 * Commit used as reference: f5476978b003fc082078b72438d61d612e4c974b (2026-11-26)
 * License: MIT
+* Adapted in: `src/hantek6254/usb/transport.py` (from `usb_transport.py`).
 
 ```
 MIT License
@@ -38,6 +39,8 @@ SOFTWARE.
 * Source: https://github.com/pvachon/libhantek6xx4
 * Commit used as reference: 8a036d71e1ac4f40683b17b6cb5a2178c510f476 (2023-05-05)
 * License: BSD-2-Clause. The text is in the "License" section of the upstream `README.md`.
+* Adapted in: `src/hantek6254/usb/transport.py`, through `usb_transport.py` of
+  hantek6254bd-mac, which is adapted from libhantek6xx4.
 
 ```
 Copyright 2019 Phil Vachon <phil@security-embedded.com>
