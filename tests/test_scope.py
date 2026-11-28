@@ -10,7 +10,7 @@ import pytest
 
 from fake_usb import finder_for, scope_device
 from hantek6254.device import CaptureError, Scope, Settings, SettingsError, Trigger
-from hantek6254.device.scope import calibration_midpoint, start_address, trigger_index
+from hantek6254.device.scope import start_address, trigger_index
 from hantek6254.usb import Transport
 
 
@@ -84,7 +84,7 @@ def test_open_runs_startup_calibration_and_frontend_init():
     # Wake delays (4), then ADC 3 ms delays, the relay 4 ms and 50 ms delays.
     assert clock.sleeps[:4] == [0.002, 0.002, 0.002, 0.015]
     assert 0.004 in clock.sleeps and 0.05 in clock.sleeps
-    assert len(scope.calibration) == 577
+    assert len(scope.calibration.words) == 577
 
 
 def test_open_rejects_bad_signature_and_closes():
@@ -341,9 +341,3 @@ def test_formulas():
     # 1 lane: group 8.
     assert trigger_index(0x8000, 0x0000, 0, 1, 1e6) == 0x8000 + 8 + 7
 
-
-def test_calibration_midpoint_blocks():
-    words = list(range(577))
-    assert calibration_midpoint(words, 0, 0.002, 4) == round((64 + 65) / 2)
-    assert calibration_midpoint(words, 1, 0.5, 2) == round((144 + 98 + 144 + 99) / 2)
-    assert calibration_midpoint(words, 3, 10.0, 1) == round((432 + 132 + 432 + 133) / 2)

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from ..usb.transport import CHIP_ADC, Transport, TransportError
+from .calibration import Calibration, CalibrationError
 from .timing import (
     CLOCK,
     GAINS,
@@ -25,9 +26,6 @@ from .timing import (
     lane_count,
     sampling_clock,
 )
-
-CALIBRATION_WORDS = 577
-CALIBRATION_SIGNATURE = 0xFBCF
 
 CMD_STATUS = bytes([0x06, 0x00])
 CMD_ADDRESSES = bytes([0x0D, 0x00])
@@ -117,13 +115,6 @@ def gain_register(ranges, order, adc_inputs: int) -> tuple[int, int]:
     return 0x2B, (gain & 0x0F) * 0x111
 
 
-def calibration_midpoint(calibration, channel: int, volts_per_div: float, adc_inputs: int) -> int:
-    """DAC offset midpoint from the factory table (references section 60)."""
-    block = 60 if volts_per_div <= 0.1 else 96 if volts_per_div <= 1 else 132
-    base = channel * 144 + block + {1: 0, 2: 2, 4: 4}[adc_inputs]
-    return round((calibration[base] + calibration[base + 1]) / 2)
-
-
 def start_address(trigger_addr: int, end_addr: int, length: int, triggered: bool) -> int:
     if length == MEMORY or not triggered:
         return (end_addr - length) & 0xFFFF
@@ -146,7 +137,7 @@ class Scope:
         self.transport = transport if transport is not None else Transport()
         self._sleep = sleep
         self._clock = clock
-        self.calibration: tuple[int, ...] = ()
+        self.calibration: Calibration | None = None
         self._reset_state()
 
     def _reset_state(self):
@@ -172,12 +163,10 @@ class Scope:
     def open(self) -> None:
         self.transport.open()
         try:
-            data = self.transport.read_calibration()
-            words = struct.unpack(f"<{CALIBRATION_WORDS}H", data)
-            if words[-1] != CALIBRATION_SIGNATURE:
-                raise CaptureError(
-                    f"Calibration table signature is 0x{words[-1]:04X}, not 0xFBCF.")
-            self.calibration = words
+            try:
+                self.calibration = Calibration.from_bytes(self.transport.read_calibration())
+            except CalibrationError as exc:
+                raise CaptureError(str(exc)) from exc
             self._reset_state()
             self.initialize_frontend()
         except BaseException:
@@ -289,7 +278,7 @@ class Scope:
             self._sleep(RELAY_SETTLE)
             self.adc(*gain_register(settings.ranges, order, adc_inputs))
             for ch, volts in enumerate(settings.ranges):
-                midpoint = calibration_midpoint(self.calibration, ch, volts, adc_inputs)
+                midpoint = self.calibration.midpoint(ch, volts, adc_inputs)
                 self._cmd(struct.pack("<BBH", OFFSET_COMMAND[ch], 0, midpoint))
         self.lanes, self.depth = lanes, settings.depth
         self.rate, self.multiplier = rate, multiplier
