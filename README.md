@@ -130,6 +130,21 @@ count, and the frame rate.
   settings. Push **Run** to start the capture again.
 * If a frame is not valid, the status bar shows the error and the capture continues.
 
+### Accuracy
+
+These values were measured on one 6254BD with the probe compensation output (0 to 2 V, 1 kHz)
+and open inputs. Other units can be different.
+
+* **Voltage** — at 0.5 to 10 V/div the amplitude is correct within the resolution (2.000 V at
+  1 V/div). Up to 250 MSa/s the sample rate does not change the amplitude. At 500 MSa/s the
+  amplitude is up to 1 % low. At 1 GSa/s it is about 6 % low.
+* **Zero level** — at 20 mV/div and below, the zero level is too high by about 2 to 3 mV (at
+  2 mV/div, more than 1 division). At 0.2 and 2 V/div it can be up to 3 codes (0.12 division)
+  high. At the other ranges it is correct within 1 code.
+* **Time** — all sample rates agree within 0.001 %. The trigger point (time 0) is within 1
+  sample of the edge up to 250 MSa/s, and within 3 samples at 500 MSa/s and 1 GSa/s.
+* **Bandwidth** — not measured.
+
 ## Install the WinUSB driver for the real scope
 
 Do this one time for each USB port that you use. You need administrator rights.

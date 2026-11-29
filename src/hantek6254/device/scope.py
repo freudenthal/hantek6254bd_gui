@@ -9,6 +9,7 @@ division is 25 codes. Conversion to volts is not done here.
 
 from __future__ import annotations
 
+import math
 import struct
 import time
 from dataclasses import dataclass, field
@@ -48,8 +49,10 @@ FULL_MEMORY_OVERRUN = 8
 lanes, 3.2 to 125 MSa/s): with a full-memory record these bytes overwrite the oldest bytes, so
 the record starts 8 bytes after the end address. hantek6254bd-mac does not do this."""
 
-# ASSUMPTION: trigger pipeline delay measured by hantek6254bd-mac on its unit.
-TRIGGER_DELAY_S = 142e-9
+TRIGGER_DELAY_TICKS = (27, 28)
+"""Trigger pipeline delay in 125 MHz clock ticks, for a rising and a falling edge. Measured on
+this scope in stage 100: 1, 2, and 4 lanes, 1.6 MSa/s to 1 GSa/s, trigger levels from 0.7 to
+1.5 divisions. hantek6254bd-mac uses 142 ns from the trigger address."""
 
 # Power-on offsets that initialize_frontend() sends before the calibration midpoints.
 DEFAULT_OFFSETS = ((0, 0x6201), (1, 0x7064), (2, 0x6980), (4, 0x72D9))
@@ -128,11 +131,25 @@ def start_address(trigger_addr: int, end_addr: int, length: int, triggered: bool
     return (trigger_addr - length // 2) & 0xFFFF
 
 
-def trigger_index(trigger_addr: int, start: int, phase: int, lanes: int, rate: float) -> int:
-    # The address locates a group of samples. The phase byte gives the place in the group.
-    group = 8 // lanes
-    coarse = ((trigger_addr - start) & 0xFFFF) // lanes
-    return coarse + group + (7 - phase) % group - round(TRIGGER_DELAY_S * rate)
+def trigger_index(trigger_addr: int, end_addr: int, start: int, phase: int, lanes: int,
+                  rate: float, after_ticks: int, falling: bool = False,
+                  multiplier: int = 1) -> int:
+    """Return the index of the first sample at or after the trigger edge.
+
+    The end address is the trigger point plus the post-trigger window (cmd 0x10 ``after``). The
+    trigger address alone is one sample group early or late in some captures (stage 100). The
+    phase byte gives the place in the group of 8 // lanes samples. With 2 lanes and multiplier
+    2 (250 MSa/s), phase bit 0 gives the sample in the clock, and bit 3 of end - trigger address
+    gives the clock in the group (stage 100)."""
+    post = round(after_ticks * rate / CLOCK)
+    end = ((end_addr - start) & 0xFFFF) // lanes
+    if lanes == 2 and multiplier == 2:
+        extra = ((end_addr - trigger_addr) & 0xFFFF) - post * lanes
+        offset = (1 - phase % 2) + (2 if extra // 8 % 2 == 0 else 0)
+    else:
+        offset = (7 - phase) % (8 // lanes)
+    delay = TRIGGER_DELAY_TICKS[bool(falling)] * rate / CLOCK
+    return math.ceil(end - post + offset - delay - 1e-9)
 
 
 class Scope:
@@ -338,7 +355,9 @@ class Scope:
         start = start_address(trigger_addr, end_addr, length, triggered)
         index = None
         if triggered:
-            index = trigger_index(trigger_addr, start, phase, self.lanes, self.rate)
+            after = capture_window(self.depth, self.lanes, self.rate)[1]
+            index = trigger_index(trigger_addr, end_addr, start, phase, self.lanes, self.rate,
+                                  after, self._armed.falling, self.multiplier)
             if not 0 <= index < self.depth:
                 self._armed = None
                 raise CaptureError(f"Trigger index {index} is outside the record.")

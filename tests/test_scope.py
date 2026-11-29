@@ -11,6 +11,7 @@ import pytest
 from fake_usb import finder_for, scope_device
 from hantek6254.device import CaptureError, Scope, Settings, SettingsError, Trigger
 from hantek6254.device.scope import start_address, trigger_index
+from hantek6254.device.timing import capture_window
 from hantek6254.usb import Transport
 
 
@@ -253,7 +254,7 @@ def test_poll_not_ready_returns_none():
 def test_poll_triggered_reads_and_splits_frame():
     scope, dev, _ = armed()
     data = bytes(i % 251 for i in range(16384))
-    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0xB000, 5), data])
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0xC000, 5), data])
     n = len(dev.log)
     frame = scope.poll()
     assert writes(dev, n) == [bytes([6, 0]), bytes([0x0D, 0]),
@@ -261,7 +262,8 @@ def test_poll_triggered_reads_and_splits_frame():
     assert dev.log[-2] == ("ctrl_in", 0xB2, 0, 0, 10)
     assert dev.log[-1] == ("read", 0x86, 16384)
     assert frame.triggered and frame.start_address == 0x7000
-    assert frame.trigger_index == 2048 + 2 + 0 - 0
+    # End 0xC000 - start 0x7000 = 5120 samples, post window 3072, phase 5: offset 0, delay 0.2.
+    assert frame.trigger_index == 2048
     assert frame.data == tuple(data[i::4] for i in range(4))
     assert frame.channels == (0, 1, 2, 3) and frame.depth == 4096
 
@@ -290,10 +292,9 @@ def test_poll_normal_without_edge_raises():
 
 
 def test_poll_trigger_index_outside_record_raises():
-    # Full memory: the start is 8 bytes after the end address. A trigger address just before the end puts
-    # the index past the record.
-    scope, dev, _ = armed(channels=(0,), depth=65536)
-    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x2FFF, 0x3000, 0), bytes(65536)])
+    # An end address equal to the trigger address puts the trigger before the record start.
+    scope, dev, _ = armed()
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0x9000, 0), bytes(16384)])
     with pytest.raises(CaptureError, match="outside"):
         scope.poll()
 
@@ -337,8 +338,51 @@ def test_formulas():
     assert start_address(0x1000, 0x5000, 0x10000, True) == 0x5008   # 8-byte overrun
     assert start_address(0x1000, 0xFFFC, 0x10000, False) == 0x0004
     assert start_address(0x1000, 0x5000, 0x4000, False) == 0x1000
-    # 4 lanes, 250 MSa/s: group 2, delay round(142e-9 * 250e6) = 36 samples.
-    assert trigger_index(0x9000, 0x7000, 6, 4, 250e6) == 2048 + 2 + 1 - 36
-    # 1 lane: group 8.
-    assert trigger_index(0x8000, 0x0000, 0, 1, 1e6) == 0x8000 + 8 + 7
+    # 1 lane, 1 MSa/s: post window 3072, phase 0 gives 7, delay 27 ticks = 0.216 samples.
+    assert trigger_index(0x1000, 0x2000, 0x0000, 0, 1, 1e6, 384000) == 8192 - 3072 + 7
+    # 4 lanes, 250 MSa/s: group 2, end - start = 5120 samples, delay 54 (rising) or 56 samples.
+    after = capture_window(4096, 4, 250e6)[1]
+    assert trigger_index(0x9000, 0xC000, 0x7000, 6, 4, 250e6, after, False, 2) == 2048 + 1 - 54
+    assert trigger_index(0x9000, 0xC000, 0x7000, 6, 4, 250e6, after, True, 2) == 2048 + 1 - 56
 
+
+def test_trigger_index_two_lanes_250_msa():
+    # Post window 3072 samples = 6144 bytes. end - trigger - 6144 = 48: bit 3 is 0, offset +2.
+    # Phase 5 (odd): offset +0. end - start = 10288 bytes = 5144 samples.
+    after = capture_window(4096, 2, 250e6)[1]
+    assert trigger_index(0x9000, 0xA830, 0x8000, 5, 2, 250e6, after, False, 2) == 2072 + 2 - 54
+    # end - trigger - 6144 = 56: bit 3 is 1, offset +0. Phase 4 (even): offset +1.
+    assert trigger_index(0x9000, 0xA838, 0x8000, 4, 2, 250e6, after, False, 2) == 2076 + 1 - 54
+    # The same addresses at 125 MSa/s (multiplier 1) use (7 - phase) % 4.
+    after = capture_window(4096, 2, 125e6)[1]
+    assert trigger_index(0x9000, 0xA838, 0x8000, 4, 2, 125e6, after) == 5148 - 3072 + 3 - 27
+
+
+# Captures on the scope (stage 100): lanes, depth, rate, falling, start, trigger address, end
+# address, phase, and the edge crossing of the trigger level. The trigger address formula of
+# hantek6254bd-mac gave an index 3.5 to 8 samples from the crossing for each of these.
+MEASURED = [
+    (1, 4096, 6250000.0, False, 0x0E90, 0x1690, 0x22A0, 7, 2062.92),
+    (1, 4096, 125000000.0, False, 0xB600, 0xBE00, 0xCA18, 5, 2047.00),
+    (1, 65536, 6250000.0, False, 0x1C68, 0x9C50, 0x1C60, 7, 32758.88),
+    (1, 65536, 125000000.0, False, 0xAF18, 0x2EF8, 0xAF10, 7, 32733.00),
+    (2, 4096, 1562500.0, True, 0x12A8, 0x22A8, 0x3AB8, 7, 2055.62),
+    (2, 4096, 125000000.0, False, 0xB708, 0xC708, 0xDF28, 5, 2040.00),
+    (2, 32768, 1562500.0, True, 0x1100, 0x90E8, 0x10F8, 7, 16379.66),
+    (2, 32768, 125000000.0, False, 0xC228, 0x4200, 0xC220, 5, 16356.00),
+    (4, 16384, 125000000.0, False, 0xBDD0, 0x3D90, 0xBDC8, 7, 8164.00),
+    # 2 lanes at 250 MSa/s: the 4 combinations of end - trigger bit 3 and phase bit 0.
+    (2, 4096, 250000000.0, False, 0x9970, 0xA970, 0xC1A8, 5, 2022.43),
+    (2, 4096, 250000000.0, False, 0x2AE8, 0x3AE8, 0x5318, 5, 2020.35),
+    (2, 4096, 250000000.0, False, 0x8D88, 0x9D88, 0xB5B8, 4, 2021.05),
+    (2, 4096, 250000000.0, False, 0x4E08, 0x5E08, 0x7640, 6, 2023.05),
+]
+
+
+@pytest.mark.parametrize("lanes, depth, rate, falling, start, trig, end, phase, crossing", MEASURED)
+def test_trigger_index_matches_measured_edge(lanes, depth, rate, falling, start, trig, end, phase,
+                                             crossing):
+    after = capture_window(depth, lanes, rate)[1]
+    multiplier = max(1, round(rate / 125e6))
+    index = trigger_index(trig, end, start, phase, lanes, rate, after, falling, multiplier)
+    assert abs(index - crossing) <= 1
