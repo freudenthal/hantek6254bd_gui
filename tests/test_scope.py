@@ -75,6 +75,13 @@ EXPECTED_INIT = (
        bytes([7, 0] + [132, 132, 124, 124] * 4 + [128] * 8),
        bytes([0x11, 0, 0, 0, 0, 0])]
 )
+FINE_ZERO = [spi_adc(r, 0) for r in range(0x34, 0x38)]
+
+
+def route(code, low, high, clock):
+    """Section 44 writes with the power-down of libhantek6xx4 (stage 107)."""
+    return [spi_adc(0x0F, 0x0200), spi_adc(0x31, clock), spi_adc(0x0F, 0), spi_adc(0x33, 3),
+            spi_adc(0x55, code), spi_adc(0x3A, low), spi_adc(0x3B, high)]
 
 
 def test_open_runs_startup_calibration_and_frontend_init():
@@ -104,12 +111,10 @@ def test_apply_four_channels_1v_dc_1msps():
     rate = scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1_000_000, 4096, (0, 1, 2, 3)))
     assert rate == 1_000_000
     w = table_words(dev)
-    expected = [
-        spi_adc(0x55, 63), spi_adc(0x3A, 0x0810), spi_adc(0x3B, 0x0204), spi_adc(0x0F, 0),
-        spi_adc(0x31, 0x0204),
+    expected = route(63, 0x0810, 0x0204, 0x0204) + [
         bytes([8, 0, 0x36, 0x36, 0x36, 0x36, 1, 0]), bytes([8, 0, 6, 6, 6, 6, 1, 1]),
         spi_adc(0x2A, 0),
-    ] + [struct.pack("<BBH", cmd, 0, midpoint(w, ch * 144 + 96 + 4))
+    ] + FINE_ZERO + [struct.pack("<BBH", cmd, 0, midpoint(w, ch * 144 + 96 + 4))
          for ch, cmd in enumerate((0, 1, 2, 4))] + [
         struct.pack("<BBI", 0x0F, 0, 124),
         struct.pack("<BBIHIH", 0x10, 0, 393228, 0, 384000, 0),
@@ -124,11 +129,10 @@ def test_apply_one_channel_1gsps_full_memory():
                                 1e9, 65536, (0,)))
     assert rate == 1e9
     w = table_words(dev)
-    expected = [
-        spi_adc(0x55, 25), spi_adc(0x3A, 0x1010), spi_adc(0x3B, 0x1010), spi_adc(0x0F, 0),
-        spi_adc(0x31, 0x0001),
+    expected = route(25, 0x1010, 0x1010, 0x0001) + [
         bytes([8, 0, 0x2E, 0x32, 0x32, 0x32, 1, 0]), bytes([8, 0, 6, 2, 2, 2, 1, 1]),
         spi_adc(0x2B, 0x222),
+    ] + FINE_ZERO + [
         struct.pack("<BBH", 0, 0, midpoint(w, 60)),
         struct.pack("<BBH", 1, 0, midpoint(w, 144 + 96)),
         struct.pack("<BBH", 2, 0, midpoint(w, 288 + 96)),
@@ -145,19 +149,19 @@ def test_apply_two_channels_route_and_gain_order():
     scope.apply(Settings((1.0, 0.2, 1.0, 0.01), ("DC",) * 4, 5e8, 4096, (1, 3)))
     out = writes(dev, n)
     # Lanes: CH2 then CH4 (mux bits 3 and 1), two ADC inputs each.
-    assert out[:5] == [spi_adc(0x55, 48), spi_adc(0x3A, 0x0808), spi_adc(0x3B, 0x0202),
-                       spi_adc(0x0F, 0), spi_adc(0x31, 0x0102)]
+    assert out[:7] == route(48, 0x0808, 0x0202, 0x0102)
     # Gain codes: CH2 0.2 V -> 5 in lane 0, CH4 0.01 V -> 7 in lane 1.
-    assert out[7] == spi_adc(0x2B, 0x575)
+    assert out[9] == spi_adc(0x2B, 0x575)
     assert out[-2] == struct.pack("<BBI", 0x0F, 0, 0)
 
 
-def test_apply_three_channels_repeats_last_in_fourth_lane():
+def test_apply_three_channels_puts_unused_channel_in_fourth_lane():
     scope, dev, _ = opened()
     n = len(dev.log)
     scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 2, 3)))
     out = writes(dev, n)
-    assert out[1:3] == [spi_adc(0x3A, 16 | 4 << 8), spi_adc(0x3B, 2 | 2 << 8)]
+    # Stage 107: input 4 samples CH2 (not enabled), not CH4 a second time.
+    assert out[5:7] == [spi_adc(0x3A, 16 | 4 << 8), spi_adc(0x3B, 2 | 8 << 8)]
     assert scope.lanes == 4
 
 
@@ -569,7 +573,7 @@ def test_apply_writes_full_scale_and_fine_gains(tmp_path):
     n = len(dev.log)
     scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
     out = writes(dev, n)
-    assert out[0] == spi_adc(0x55, 25)  # the route writes the default
+    assert out[4] == spi_adc(0x55, 25)  # the route writes the default
     i = out.index(spi_adc(0x55, 3))
     assert out[i + 1:i + 5] == [spi_adc(r, v) for r, v in fine_gain_writes([5, -5, 10, 0, 0, 0,
                                                                             0, 1])]
@@ -580,11 +584,33 @@ def test_apply_writes_full_scale_and_fine_gains(tmp_path):
     scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 5e8, 4096, (0, 1)))
     out = writes(dev, n)
     assert spi_adc(0x55, 43) in out and all(w[0] != 0x1E for w in out)
-    # Four ADC inputs: the default code and fine gains 0.
+    # Four ADC inputs and no 4-input codes: the default code and fine gains 0.
     n = len(dev.log)
     scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1)))
     out = writes(dev, n)
     assert spi_adc(0x55, 63) in out and spi_adc(0x34, 0) in out and spi_adc(0x37, 0) in out
+
+
+def test_apply_writes_four_input_codes_of_the_channels(tmp_path):
+    match = GainMatch(DEVICE_ID)
+    match.inputs = {(2, 0): [0, -30], (2, 1): [-50, -40], (3, 1): [-44, -38], (3, 2): [-60, -20]}
+    path = tmp_path / "g.json"
+    match.save(path)
+    scope, dev, _ = make_scope(gain_match_path=path)
+    scope.open()
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e6, 4096, (2, 3)))
+    out = writes(dev, n)
+    # CH3 on input 1, CH4 on input 2. CH1 on input 3 has no codes: the CH4 codes of input 3.
+    # CH2 on input 4: no codes on that input, 0.
+    for r, v in fine_gain_writes([0, -30, -44, -38, -60, -20, 0, 0]):
+        assert spi_adc(r, v) in out
+    # A new channel order: CH1 on input 1 uses the CH3 codes of input 1, CH3 on input 2 its own.
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e6, 4096, (0, 2)))
+    out = writes(dev, n)
+    for r, v in fine_gain_writes([0, -30, -50, -40, -60, -20, 0, 0]):
+        assert spi_adc(r, v) in out
 
 
 def test_apply_sends_rest_with_cmd_1e_when_large(tmp_path):
@@ -603,13 +629,15 @@ def test_apply_sends_rest_with_cmd_1e_when_large(tmp_path):
     assert gain_packet((g1, g1, g2, g2)) in out
 
 
-def test_apply_without_gain_match_is_stage_105(tmp_path):
+def test_apply_without_gain_match_writes_defaults(tmp_path):
     scope, dev, _ = opened()
     n = len(dev.log)
     scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
     out = writes(dev, n)
     fine = [w for w in out if w[:2] == bytes([8, 0]) and w[6] == 4 and w[5] in range(0x34, 0x38)]
-    assert out.count(spi_adc(0x55, 25)) == 1 and fine == []
+    # The route powers the ADC down, so the fine gains are written again (all 0).
+    assert out.count(spi_adc(0x55, 25)) == 1 and fine == FINE_ZERO
+    assert all(w[0] != 0x1E for w in out)
 
 
 def model_gain_capture(scope, signal=(0, 1)):
@@ -620,17 +648,26 @@ def model_gain_capture(scope, signal=(0, 1)):
     mode_error = {(0, 1): -0.065, (1, 1): -0.052, (0, 2): -0.008, (1, 2): -0.015}
     branch_error = {1: [0.003, 0.010, -0.006, -0.007, 0.004, 0.001, -0.002, -0.003],
                     2: [0.003, 0.009, -0.006, -0.007, 0.006, 0.002, -0.004, -0.004]}
+    # 4 ADC inputs (stage 107): error of a channel on input k (even branch), and of the odd
+    # branch of each input against its even branch.
+    input_error = {(1, 1): 0.006, (2, 1): 0.006, (2, 2): 0.007, (3, 1): 0.005, (3, 2): 0.007,
+                   (3, 3): 0.0025}
+    odd_error = (0.004, -0.0005, -0.003, -0.0012)
     golden = (math.sqrt(5) - 1) / 2
 
     def phase_gain(ch, phase):
         n = scope.adc_inputs
         if n == 4:
-            return 1.0
+            k = scope.channels.index(ch)
+            odd = phase % 2 == 1 and scope.rate >= 250e6
+            return (1 + input_error.get((ch, k), 0.0) + (odd_error[k] if odd else 0.0)
+                    + 0.000118 * scope._fine[2 * k + odd])
         first = scope.channels.index(ch) == 0
         branch = next(b for b, ps in BRANCH_PHASES[n].items() if phase in ps
                       and (n == 1 or (b <= 4) == first))
         stream = (phase // 2) if n == 1 else (phase % 4 >= 2) + (0 if first else 2)
-        return ((1 + mode_error[(ch, n)]) * (1 - 0.0024 * (scope._fullscale - FULL_SCALE[n]))
+        return ((1 + mode_error.get((ch, n), -0.01))
+                * (1 - 0.0024 * (scope._fullscale - FULL_SCALE[n]))
                 * (1 + branch_error[n][branch - 1] + 0.000118 * scope._fine[branch - 1])
                 * scope._gains[stream] / 1024)
 
@@ -673,6 +710,26 @@ def test_calibrate_gain_with_a_model():
     for (ch, group, n), (error, spread) in match.residual.items():
         assert abs(error) < 0.5 and spread < 0.5, (ch, n, error, spread)
     assert scope.gain_match is match and scope.settings is None
+    # 4 ADC inputs: CH1 can only be on input 1, CH2 on inputs 1 and 2.
+    assert set(match.inputs) == {(0, 0), (1, 0), (1, 1)}
+    assert match.inputs[(0, 0)][0] == 0 and abs(match.inputs[(0, 0)][1] + 34) <= 2
+    assert abs(match.inputs[(1, 1)][0] + 51) <= 2
+
+
+def test_calibrate_gain_four_inputs_with_a_model():
+    scope, dev, _ = opened()
+    model_gain_capture(scope, signal=(2, 3))
+    lines = []
+    match = scope.calibrate_gain(lines.append)
+    assert set(match.inputs) == {(2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2), (3, 3)}
+    # Input 3: 0.7 % high needs -59 steps; the odd branch -0.3 % more needs about +25 less.
+    assert abs(match.inputs[(3, 2)][0] + 59) <= 2 and abs(match.inputs[(3, 2)][1] + 34) <= 3
+    assert abs(match.inputs[(3, 3)][0] + 21) <= 2
+    for (ch, k), (error, spread) in match.input_residual.items():
+        assert abs(error) < 0.1 and spread < 0.2, (ch, k, error, spread)
+    assert any("CH4 4 ADC inputs" in line and "input 4" in line for line in lines)
+    # A 3-channel set (CH1, CH2, CH3) puts CH4 on the fourth input: CH3 uses its input 3 codes.
+    assert scope.gain_match.codes(4, (0, 1, 2))[4:6] == tuple(match.inputs[(2, 2)])
 
 
 def test_calibrate_gain_needs_a_signal():

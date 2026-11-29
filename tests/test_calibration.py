@@ -199,13 +199,19 @@ def match_example():
     match.fullscale = {(0, 7, 1): 2, (0, 7, 2): 47, (1, 7, 2): 43, (1, 5, 2): 40}
     match.extra = {(0, 7, 1): 0.99}
     match.second = 1.004
+    match.inputs = {(0, 0): [0, -30], (1, 0): [0, -20], (1, 1): [-50, -45], (3, 3): [-20, -10]}
     return match
 
 
 def test_gain_match_lookup():
     match = match_example()
     ranges = (0.5, 0.05, 1.0, 1.0)
-    assert match.codes(1) == (1, 2, 3, 4, 5, 6, 7, 8) and match.codes(4) == (0,) * 8
+    assert match.codes(1) == (1, 2, 3, 4, 5, 6, 7, 8) and match.codes(1, (2,)) == match.codes(1)
+    # 4 ADC inputs: the codes of the channel on each input; else the mean of the other
+    # channels on that input; else 0.
+    assert match.codes(4, (0, 1, 2, 3)) == (0, -30, -50, -45, 0, 0, -20, -10)
+    assert match.codes(4, (2, 3)) == (0, -25, -50, -45, 0, 0, -20, -10)
+    assert GainMatch().codes(4, (0,)) == (0,) * 8
     assert match.has(0, 1) and not match.has(1, 1) and not match.has(2, 2)
     # Group 9 (2 V/div) and group 5 without a value use group 7.
     assert match.fullscale_code((0,), (2.0,) * 4, 1) == 2
@@ -224,16 +230,31 @@ def test_gain_match_json_merge_and_load(tmp_path):
     path = tmp_path / "g.json"
     match.save(path)
     loaded = GainMatch.load(path, "DSO X")
-    assert (loaded.branch, loaded.fullscale, loaded.extra, loaded.second) == (
-        match.branch, match.fullscale, match.extra, match.second)
+    assert (loaded.branch, loaded.fullscale, loaded.extra, loaded.second, loaded.inputs) == (
+        match.branch, match.fullscale, match.extra, match.second, match.inputs)
     assert len(GainMatch.load(path, "DSO Y")) == 0 and len(GainMatch.load(tmp_path / "n", "")) == 0
     newer = GainMatch("DSO X")
     newer.branch = {1: [0] * 8}
     newer.fullscale = {(2, 7, 1): 10, (0, 7, 1): 5}
+    newer.inputs = {(3, 3): [-25, -12], (2, 1): [-40, -38]}
     merged = newer.merge(match)
-    assert merged.branch == {1: [round((c + 0) / 2) for c in match.branch[1]], 2: match.branch[2]}
+    # The new run replaces the branch codes of the ADC input counts that it measured.
+    assert merged.branch == {1: [0] * 8, 2: match.branch[2]}
     assert merged.fullscale[(0, 7, 1)] == 5 and merged.fullscale[(1, 7, 2)] == 43
     assert (0, 7, 1) not in merged.extra and merged.second == 1.004
+    assert merged.inputs == {**match.inputs, (3, 3): [-25, -12], (2, 1): [-40, -38]}
+
+
+def test_gain_match_version_2_file_loads(tmp_path):
+    import json as json_module
+    data = json_module.loads(match_example().to_json())
+    data["version"] = 2
+    del data["inputs"]
+    path = tmp_path / "g.json"
+    path.write_text(json_module.dumps(data), encoding="utf-8")
+    loaded = GainMatch.load(path, "DSO X")
+    assert loaded.inputs == {} and loaded.codes(4, (0,)) == (0,) * 8
+    assert loaded.branch == match_example().branch and len(loaded.fullscale) == 4
 
 
 @pytest.mark.parametrize("change", [
@@ -245,6 +266,8 @@ def test_gain_match_json_merge_and_load(tmp_path):
     {"fullscale": [[0, 7, 1, 64]]},
     {"extra": [[0, 7, 1, 1.5]]},
     {"second": 1.2},
+    {"inputs": [[1, 2, 0, 0]]},
+    {"inputs": [[0, 0, 64, 0]]},
 ])
 def test_gain_match_damaged_file_raises(tmp_path, change):
     import json as json_module

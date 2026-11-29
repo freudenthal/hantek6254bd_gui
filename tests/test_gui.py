@@ -561,7 +561,7 @@ def test_gain_calibration_command_merges(tmp_path):
     assert gain_calibration(path, factory=FakeScope, out=lines.append) == 0
     merged = GainMatch.load(path, "DSO X")
     assert merged.fullscale == {(0, 7, 1): 3, (2, 7, 1): 9}
-    assert "Saved 2 channel and range factors" in lines[-1]
+    assert "Saved 2 channel entries" in lines[-1]
 
     def failing():
         raise DeviceNotFound("No Hantek 6254BD found.")

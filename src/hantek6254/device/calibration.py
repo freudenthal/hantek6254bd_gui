@@ -187,13 +187,19 @@ def gain_packet(gains, zero: int = 128) -> bytes:
 # before the 8-bit codes. The cmd 0x1E multiply acts on the 8-bit codes and truncates: a gain
 # within 0.8 % of x1 changes no code (stage 106). It is used only for a rest that 0x55 cannot
 # reach. The user measures the match with the probe compensation output.
+# Stage 107: with 4 ADC inputs, inputs 2-4 read 0.2-0.9 % above input 1, and the odd branch of
+# an input differs from the even branch by up to 0.5 %. The match holds fine gain codes for
+# each channel on each ADC input.
 
 BRANCH_PHASES = {
     1: {1: (0,), 2: (2,), 3: (5,), 4: (7,), 5: (3,), 6: (1,), 7: (6,), 8: (4,)},
     2: {1: (0, 4), 2: (2, 6), 3: (1, 5), 4: (3, 7), 5: (0, 4), 6: (2, 6), 7: (1, 5), 8: (3, 7)},
+    4: {b: (0, 2, 4, 6) if b % 2 else (1, 3, 5, 7) for b in range(1, 9)},
 }
-"""Sample phases (index mod 8 in the record of a channel) of each branch. Measured in stage 106.
-With 2 ADC inputs, branches 1-4 sample the first input and 5-8 the second."""
+"""Sample phases (index mod 8 in the record of a channel) of each branch at the full rate of the
+mode. Measured in stage 106 and 107. With 2 ADC inputs, branches 1-4 sample the first input and
+5-8 the second. With 4 ADC inputs, branches 2k+1 and 2k+2 sample input k (0-3); at 250 MSa/s
+they give the even and odd samples, at 125 MSa/s and less only branch 2k+1 is in the record."""
 FINE_GAIN_STEP = 0.000118
 """Gain change for one fine gain step (stage 106: 0.50-0.62 % for 48 steps)."""
 FINE_GAIN_LIMIT = (-64, 63)
@@ -204,13 +210,23 @@ FULL_SCALE_STEP = 0.0024
 """Gain decrease for one full scale code up (stage 106: 0.23-0.26 % per code)."""
 EXTRA_GAIN_MIN = 0.008
 """A rest smaller than this is not sent with cmd 0x1E (it changes no code)."""
-GAIN_MATCH_VERSION = 2
+GAIN_MATCH_VERSION = 3
+GAIN_MATCH_VERSIONS = (2, 3)
+"""Versions that load. Version 2 (stage 106) has no 4-input codes."""
 GAIN_GROUPS = (5, 7, 9)
 
 
 def branch_input(adc_inputs: int, branch: int) -> int:
-    """ADC input (0 or 1) that a branch samples. With 1 ADC input all branches sample input 0."""
+    """ADC input (0-3) that a branch samples. With 1 ADC input all branches sample input 0."""
+    if adc_inputs == 4:
+        return (branch - 1) // 2
     return 1 if adc_inputs == 2 and branch > 4 else 0
+
+
+def lane_order(channels) -> tuple[int, ...]:
+    """Channel on each ADC input and lane: the enabled channels, then the other channels."""
+    channels = tuple(channels)
+    return channels + tuple(ch for ch in range(4) if ch not in channels)
 
 
 def fine_gain_writes(codes) -> list[tuple[int, int]]:
@@ -231,12 +247,16 @@ def branch_errors(adc_inputs: int, deviation) -> list[float]:
 
 
 class GainMatch:
-    """Measured gain corrections for 1 and 2 ADC inputs (stage 106)."""
+    """Measured gain corrections for 1 and 2 ADC inputs (stage 106) and 4 ADC inputs (stage
+    107)."""
 
     def __init__(self, device: str = ""):
         self.device = device
         self.branch: dict[int, list[int]] = {}
-        """Fine gain code of branches 1-8, by ADC input count."""
+        """Fine gain code of branches 1-8, by ADC input count (1 or 2)."""
+        self.inputs: dict[tuple[int, int], list[int]] = {}
+        """4 ADC inputs: fine gain codes [even branch, odd branch] by (channel, ADC input 0-3).
+        The even branch of input 0 is the reference and stays 0."""
         self.fullscale: dict[tuple[int, int, int], int] = {}
         """Full scale code by (channel, range group 5, 7, or 9, ADC input count)."""
         self.extra: dict[tuple[int, int, int], float] = {}
@@ -245,11 +265,28 @@ class GainMatch:
         """Gain of the first ADC input / gain of the second, with 2 ADC inputs (stage 106)."""
         self.residual: dict = {}
         """Check results of calibrate_gain(). Not saved."""
+        self.input_residual: dict = {}
+        """4-input check results of calibrate_gain() by (channel, ADC input). Not saved."""
 
     def __len__(self) -> int:
-        return len(self.fullscale)
+        return len(self.fullscale) + len(self.inputs)
 
-    def codes(self, adc_inputs: int) -> tuple[int, ...]:
+    def input_codes(self, channel: int, adc_input: int) -> tuple[int, int]:
+        """4 ADC inputs: the codes of `channel` on `adc_input`. Not measured: the mean of the
+        other channels on that input, else 0."""
+        own = self.inputs.get((channel, adc_input))
+        if own is not None:
+            return tuple(own)
+        others = [v for (ch, k), v in self.inputs.items() if k == adc_input]
+        if not others:
+            return (0, 0)
+        return tuple(round(sum(v[i] for v in others) / len(others)) for i in range(2))
+
+    def codes(self, adc_inputs: int, channels=()) -> tuple[int, ...]:
+        """Fine gain codes of branches 1-8. 4 ADC inputs: from the channel on each input."""
+        if adc_inputs == 4:
+            return tuple(c for k, ch in enumerate(lane_order(channels))
+                         for c in self.input_codes(ch, k))
         return tuple(self.branch.get(adc_inputs, (0,) * 8))
 
     def _key(self, channel: int, volts_per_div: float, adc_inputs: int):
@@ -289,25 +326,25 @@ class GainMatch:
         return factor * self.extra.get(key, 1.0)
 
     def merge(self, older: "GainMatch") -> "GainMatch":
-        """Return this match with the channel entries of `older` that this one does not have.
-        The branch codes belong to the ADC but were measured with other channels: use the mean
-        of both runs."""
+        """Return this match with the entries of `older` that this one does not have. The
+        branch codes of 1 and 2 ADC inputs belong to the ADC: the new run replaces them
+        (stage 107: with the power-down route they do not change with the channel)."""
         merged = GainMatch(self.device)
         merged.branch = {**older.branch, **self.branch}
-        for n in set(older.branch) & set(self.branch):
-            merged.branch[n] = [round((a + b) / 2) for a, b in zip(older.branch[n],
-                                                                  self.branch[n])]
+        merged.inputs = {**older.inputs, **self.inputs}
         merged.fullscale = {**older.fullscale, **self.fullscale}
         merged.extra = {k: v for k, v in older.extra.items() if k not in self.fullscale}
         merged.extra.update(self.extra)
         merged.second = self.second if self.second != 1.0 else older.second
         merged.residual = self.residual
+        merged.input_residual = self.input_residual
         return merged
 
     def to_json(self) -> str:
         return json.dumps({
             "version": GAIN_MATCH_VERSION, "device": self.device,
             "branch": {str(n): list(v) for n, v in sorted(self.branch.items())},
+            "inputs": [[ch, k, *v] for (ch, k), v in sorted(self.inputs.items())],
             "fullscale": [[ch, g, n, c] for (ch, g, n), c in sorted(self.fullscale.items())],
             "extra": [[ch, g, n, round(f, 6)] for (ch, g, n), f in sorted(self.extra.items())],
             "second": round(self.second, 6),
@@ -316,7 +353,7 @@ class GainMatch:
     @classmethod
     def from_json(cls, text: str) -> "GainMatch":
         data = json.loads(text)
-        if data.get("version") != GAIN_MATCH_VERSION:
+        if data.get("version") not in GAIN_MATCH_VERSIONS:
             raise CalibrationError(f"Gain match version {data.get('version')!r} is not known.")
         match = cls(str(data.get("device", "")))
 
@@ -330,6 +367,12 @@ class GainMatch:
                     FINE_GAIN_LIMIT[0] <= int(c) <= FINE_GAIN_LIMIT[1] for c in codes):
                 raise CalibrationError(f"Gain match branch entry {n!r} is not valid.")
             match.branch[int(n)] = [int(c) for c in codes]
+        for ch, k, even, odd in data.get("inputs", []):
+            if ch not in range(4) or k not in range(ch + 1) or not all(
+                    FINE_GAIN_LIMIT[0] <= int(c) <= FINE_GAIN_LIMIT[1] for c in (even, odd)):
+                raise CalibrationError(f"Gain match input entry {[ch, k, even, odd]!r} is not "
+                                       "valid.")
+            match.inputs[(ch, k)] = [int(even), int(odd)]
         for ch, group, n, code in data["fullscale"]:
             if not FULL_SCALE_LIMIT[0] <= int(code) <= FULL_SCALE_LIMIT[1]:
                 raise CalibrationError(f"Gain match full scale code {code!r} is not valid.")

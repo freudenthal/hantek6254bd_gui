@@ -53,7 +53,7 @@ def gain_calibration(path=None, factory=None, out=print) -> int:
     factory = factory or functools.partial(Scope, zero_trim_path=default_trim_path())
     out("Gain match. Connect probes from one or more inputs to the probe compensation output "
         "(x1 for 0.2 to 10 V/div, x10 for 10 to 100 mV/div). Run the zero calibration first. "
-        "This takes about 1 minute.")
+        "This takes about 2 minutes.")
     try:
         with factory() as scope:
             match = scope.calibrate_gain(out)
@@ -67,7 +67,7 @@ def gain_calibration(path=None, factory=None, out=print) -> int:
         older = GainMatch(match.device)
     merged = match.merge(older)
     merged.save(path)
-    out(f"Saved {len(merged)} channel and range factors to {path}.")
+    out(f"Saved {len(merged)} channel entries to {path}.")
     return 0
 
 
