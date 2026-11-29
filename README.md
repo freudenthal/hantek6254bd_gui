@@ -136,10 +136,12 @@ These values were measured on one 6254BD with the probe compensation output (0 t
 and open inputs. Other units can be different.
 
 * **Voltage** — at 0.5 to 10 V/div the amplitude is correct within the resolution (2.000 V at
-  1 V/div). Up to 250 MSa/s the sample rate does not change the amplitude. At 500 MSa/s and
-  1 GSa/s the application uses the amplitude table in the scope memory. The amplitude is then
-  within −0.2 to +2.6 % of the low-rate value (without the table: up to 7.7 % low). At these
-  two rates, neighbouring samples can differ by up to 2 % (ADC core mismatch).
+  1 V/div). Up to 250 MSa/s the sample rate does not change the amplitude; with two or more
+  channels, the second channel can read up to 0.8 % high. At 500 MSa/s and 1 GSa/s, after the
+  gain match (see below), the amplitude is within 0.5 % of the low-rate value and neighbouring
+  samples agree within about 0.5 %. Without the gain match the application uses the amplitude
+  table in the scope memory: −0.2 to +2.6 % (without any correction: up to 7.7 % low), and
+  neighbouring samples can differ by up to 2 %.
 * **Zero level** — without a zero calibration, the zero level at 20 mV/div and below is too
   high by about 2 to 3 mV (at 2 mV/div, more than 1 division). After the zero calibration (see
   below) it is within 0.3 code (0.012 division) at 20 mV/div and above, and within about 0.3 mV
@@ -161,6 +163,20 @@ The command saves the result in `%LOCALAPPDATA%\hantek6254\zero-trim.json`. The 
 uses it when it opens the scope. The file holds the identification of the scope. The
 application does not use the file with a different scope. If an input is not at 0 V, the
 command stops with a message and saves nothing.
+
+### Gain match
+
+Do this after the zero calibration. It corrects the gain at 500 MSa/s and 1 GSa/s.
+
+1. Connect probes from one or more inputs to the probe compensation output of the scope. Set
+   the probes to ×1.
+2. Run `uv run hantek6254 --gain-cal`. It finds the inputs with the signal by itself and takes
+   about 1 minute.
+3. Optional: set the probes to ×10 and run it again (for 10 to 100 mV/div). Move the probes to
+   the other inputs and run it again. Each run keeps the values of the other inputs.
+
+The command saves the result in `%LOCALAPPDATA%\hantek6254\gain-match.json`. The application
+uses it for the same scope only. An input with no match keeps the amplitude table correction.
 
 ## Install the WinUSB driver for the real scope
 

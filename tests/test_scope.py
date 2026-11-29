@@ -71,6 +71,7 @@ EXPECTED_INIT = (
     + [bytes([0, 0, 0x01, 0x62]), bytes([1, 0, 0x64, 0x70]), bytes([2, 0, 0x80, 0x69]),
        bytes([4, 0, 0xD9, 0x72]),
        struct.pack("<H4H16x", 0x1E, 1024, 1024, 1024, 1024),
+       spi_adc(0x34, 0), spi_adc(0x35, 0), spi_adc(0x36, 0), spi_adc(0x37, 0),
        bytes([7, 0] + [132, 132, 124, 124] * 4 + [128] * 8),
        bytes([0x11, 0, 0, 0, 0, 0])]
 )
@@ -540,3 +541,144 @@ def test_calibrate_zero_rejects_a_connected_input():
     with pytest.raises(CaptureError, match="CH2 is not at 0 V"):
         scope.calibrate_zero(channels=(1,))
     assert scope.zero_trim is old
+
+
+# Stage 106: gain match in apply() and calibrate_gain().
+
+from hantek6254.device.calibration import (  # noqa: E402
+    BRANCH_PHASES,
+    FULL_SCALE,
+    GainMatch,
+    fine_gain_writes,
+)
+
+
+def match_file(tmp_path):
+    match = GainMatch(DEVICE_ID)
+    match.branch = {1: [5, -5, 10, 0, 0, 0, 0, 1], 2: [1, 2, 3, 4, 5, 6, 7, 8]}
+    match.fullscale = {(0, 7, 1): 3, (0, 7, 2): 46, (1, 7, 2): 40}
+    path = tmp_path / "gain-match.json"
+    match.save(path)
+    return path
+
+
+def test_apply_writes_full_scale_and_fine_gains(tmp_path):
+    scope, dev, _ = make_scope(gain_match_path=match_file(tmp_path))
+    scope.open()
+    assert len(scope.gain_match) == 3
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
+    out = writes(dev, n)
+    assert out[0] == spi_adc(0x55, 25)  # the route writes the default
+    i = out.index(spi_adc(0x55, 3))
+    assert out[i + 1:i + 5] == [spi_adc(r, v) for r, v in fine_gain_writes([5, -5, 10, 0, 0, 0,
+                                                                            0, 1])]
+    assert all(w[0] != 0x1E for w in out)  # the gain match gives x1: no cmd 0x1E
+    # Two channels at 500 MSa/s: the shared code is the mean (43). CH2 on the second input
+    # keeps 0.72 %: below 0.8 %, no cmd 0x1E.
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 5e8, 4096, (0, 1)))
+    out = writes(dev, n)
+    assert spi_adc(0x55, 43) in out and all(w[0] != 0x1E for w in out)
+    # Four ADC inputs: the default code and fine gains 0.
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1)))
+    out = writes(dev, n)
+    assert spi_adc(0x55, 63) in out and spi_adc(0x34, 0) in out and spi_adc(0x37, 0) in out
+
+
+def test_apply_sends_rest_with_cmd_1e_when_large(tmp_path):
+    match = GainMatch(DEVICE_ID)
+    match.fullscale = {(0, 7, 2): 50, (1, 7, 2): 40}
+    match.extra = {}
+    path = tmp_path / "g.json"
+    match.save(path)
+    scope, dev, _ = make_scope(gain_match_path=path)
+    scope.open()
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 5e8, 4096, (0, 1)))
+    out = writes(dev, n)
+    # Shared code 45: CH1 is 5 codes low (1 - 1.2 %), CH2 5 codes high (+1.2 %).
+    g1, g2 = round(1024 * (1 - 0.012)), round(1024 * 1.012)
+    assert gain_packet((g1, g1, g2, g2)) in out
+
+
+def test_apply_without_gain_match_is_stage_105(tmp_path):
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
+    out = writes(dev, n)
+    fine = [w for w in out if w[:2] == bytes([8, 0]) and w[6] == 4 and w[5] in range(0x34, 0x38)]
+    assert out.count(spi_adc(0x55, 25)) == 1 and fine == []
+
+
+def model_gain_capture(scope, signal=(0, 1)):
+    """capture() of a scope with the compensation output on `signal` channels: mode gain
+    errors, branch errors, register 0x55 and fine gain effects, and the cmd 0x1E gains."""
+    import math
+
+    mode_error = {(0, 1): -0.065, (1, 1): -0.052, (0, 2): -0.008, (1, 2): -0.015}
+    branch_error = {1: [0.003, 0.010, -0.006, -0.007, 0.004, 0.001, -0.002, -0.003],
+                    2: [0.003, 0.009, -0.006, -0.007, 0.006, 0.002, -0.004, -0.004]}
+    golden = (math.sqrt(5) - 1) / 2
+
+    def phase_gain(ch, phase):
+        n = scope.adc_inputs
+        if n == 4:
+            return 1.0
+        first = scope.channels.index(ch) == 0
+        branch = next(b for b, ps in BRANCH_PHASES[n].items() if phase in ps
+                      and (n == 1 or (b <= 4) == first))
+        stream = (phase // 2) if n == 1 else (phase % 4 >= 2) + (0 if first else 2)
+        return ((1 + mode_error[(ch, n)]) * (1 - 0.0024 * (scope._fullscale - FULL_SCALE[n]))
+                * (1 + branch_error[n][branch - 1] + 0.000118 * scope._fine[branch - 1])
+                * scope._gains[stream] / 1024)
+
+    def capture(trigger):
+        import numpy as np
+
+        depth = scope.depth
+        volts = scope.settings.ranges
+        i = np.arange(depth)
+        dither = (i // 8 * golden) % 1
+        if scope.rate > 2e6:
+            high = i >= depth // 2
+        else:
+            high = (i // 500) % 2 == 1
+        data = []
+        for ch in scope.channels:
+            if ch not in signal:
+                data.append(bytes([128]) * depth)
+                continue
+            amp = 2.0 / volts[ch] * 25
+            gains = np.array([phase_gain(ch, p) for p in range(8)])[i % 8]
+            level = 128 + np.where(high, amp * gains, 0.0)
+            data.append(np.clip(np.floor(level + dither), 0, 255).astype(np.uint8).tobytes())
+        return Frame(tuple(data), scope.channels, scope.rate, depth, True, depth // 2, 0,
+                     scope.settings)
+
+    scope.capture = capture
+
+
+def test_calibrate_gain_with_a_model():
+    scope, dev, _ = opened()
+    model_gain_capture(scope)
+    lines = []
+    match = scope.calibrate_gain(lines.append)
+    assert "CH1 0.5 V/div" in lines[0] and "CH2 0.5 V/div" in lines[0]
+    assert set(match.fullscale) == {(0, 7, 1), (0, 7, 2), (1, 7, 1), (1, 7, 2)}
+    # 6.5 % low needs about 27 codes less than 25: the limit 0, and a rest in cmd 0x1E.
+    assert match.fullscale[(0, 7, 1)] == 0 and (0, 7, 1) in match.extra
+    assert 40 <= match.fullscale[(1, 7, 2)] <= 44
+    for (ch, group, n), (error, spread) in match.residual.items():
+        assert abs(error) < 0.5 and spread < 0.5, (ch, n, error, spread)
+    assert scope.gain_match is match and scope.settings is None
+
+
+def test_calibrate_gain_needs_a_signal():
+    scope, dev, _ = opened()
+    model_gain_capture(scope, signal=())
+    old = scope.gain_match
+    with pytest.raises(CaptureError, match="No input has a usable square wave"):
+        scope.calibrate_gain()
+    assert scope.gain_match is old

@@ -17,11 +17,20 @@ from typing import Callable
 
 from ..usb.transport import CHIP_ADC, Transport, TransportError
 from .calibration import (
+    AMPLITUDE_RANGE,
     AMPLITUDE_UNITY,
+    EXTRA_GAIN_MIN,
+    FINE_GAIN_LIMIT,
+    FINE_GAIN_STEP,
+    FULL_SCALE,
+    FULL_SCALE_LIMIT,
     AmplitudeTable,
     Calibration,
     CalibrationError,
+    GainMatch,
     ZeroTrim,
+    branch_errors,
+    fine_gain_writes,
     gain_packet,
     stream_channels,
 )
@@ -80,6 +89,19 @@ ZERO_TOLERANCE = 0.25
 ZERO_PASSES = 5
 ZERO_OPEN_LIMIT = 60
 """Codes. A larger zero error means that the input is not open."""
+
+GAIN_CANDIDATES = {5: (0.05, 0.1, 0.02, 0.01), 7: (0.5, 1.0, 0.2), 9: (2.0, 5.0)}
+"""Gain match: ranges to try for each range group. The range with the largest usable
+amplitude (GAIN_USABLE divisions, no clipping) is used."""
+GAIN_USABLE = (1.5, 8.0)
+GAIN_MODES = ((1, 1e9), (2, 500e6))
+GAIN_REFERENCE_RATE = 25e6
+GAIN_WINDOW = (8e-6, 30e-6)
+"""Seconds before and after the edge of the compensation signal that the gain match uses."""
+GAIN_FRAMES = 8
+"""Frames for one gain measurement. The offset DAC moves the zero over one code across the
+frames (dither): at 25 MSa/s the codes have almost no noise."""
+GAIN_PASSES = 3
 
 
 class SettingsError(ValueError):
@@ -179,7 +201,8 @@ class Scope:
 
     def __init__(self, transport: Transport | None = None,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic, zero_trim_path=None):
+                 clock: Callable[[], float] = time.monotonic, zero_trim_path=None,
+                 gain_match_path=None):
         self.transport = transport if transport is not None else Transport()
         self._sleep = sleep
         self._clock = clock
@@ -188,6 +211,9 @@ class Scope:
         self.calibration: Calibration | None = None
         self.amplitude = AmplitudeTable.unity()
         self.zero_trim = ZeroTrim()
+        self.gain_match_path = gain_match_path
+        """File of the gain match (see calibrate_gain()). None: no match."""
+        self.gain_match = GainMatch()
         self.device_id = ""
         self._reset_state()
 
@@ -203,6 +229,8 @@ class Scope:
         self._armed: Trigger | None = None
         self._gains = (AMPLITUDE_UNITY,) * 4
         self._dacs: list[int | None] = [None] * 4
+        self._fine = (0,) * 8
+        self._fullscale = FULL_SCALE[4]
 
     # Life cycle
 
@@ -228,6 +256,12 @@ class Scope:
             if self.zero_trim_path is not None:
                 try:
                     self.zero_trim = ZeroTrim.load(self.zero_trim_path, self.device_id)
+                except CalibrationError as exc:
+                    raise CaptureError(str(exc)) from exc
+            self.gain_match = GainMatch(self.device_id)
+            if self.gain_match_path is not None:
+                try:
+                    self.gain_match = GainMatch.load(self.gain_match_path, self.device_id)
                 except CalibrationError as exc:
                     raise CaptureError(str(exc)) from exc
             self._reset_state()
@@ -256,8 +290,9 @@ class Scope:
 
     def _route(self, adc_inputs: int, order: tuple[int, ...]) -> None:
         low, high = adc_mux(adc_inputs, order)
-        fullscale, clock = {4: (63, 0x0204), 2: (48, 0x0102), 1: (25, 0x0001)}[adc_inputs]
-        self.adc(0x55, fullscale)
+        clock = {4: 0x0204, 2: 0x0102, 1: 0x0001}[adc_inputs]
+        self.adc(0x55, FULL_SCALE[adc_inputs])
+        self._fullscale = FULL_SCALE[adc_inputs]
         self.adc(0x3A, low)
         self.adc(0x3B, high)
         self.adc(0x0F, 0)
@@ -287,6 +322,9 @@ class Scope:
             self._cmd(struct.pack("<HH", command, offset))
         # Gain of the 4 FPGA data streams, all x1 (stage 105, references hantek-sdk.md).
         self._cmd(gain_packet(self._gains))
+        # HMCAD1511 fine gain of the 8 branches, all 0 (stage 106).
+        for register, value in fine_gain_writes(self._fine):
+            self.adc(register, value)
         self._cmd(bytes([7, 0] + [132, 132, 124, 124] * 4 + [128] * 8))
         self._cmd(struct.pack("<HHH", 0x11, 0, 0))
 
@@ -342,9 +380,9 @@ class Scope:
             self._cmd(bytes([8, 0, *(b & RELAY_KEEP_MASK for b in bits), 1, 1]))
             self._sleep(RELAY_SETTLE)
             self.adc(*gain_register(settings.ranges, order, adc_inputs))
+        self._sync_adc_gain(adc_inputs, channels, settings.ranges)
         self._send_offsets(settings.ranges, adc_inputs, multiplier, force=range_changed)
-        gains = tuple(self.amplitude.gain(ch, settings.ranges[ch], adc_inputs)
-                      for ch in stream_channels(adc_inputs, order))
+        gains = self.stream_gains(settings.ranges, adc_inputs, order, channels)
         if gains != self._gains:
             self._cmd(gain_packet(gains))
             self._gains = gains
@@ -356,6 +394,39 @@ class Scope:
         self.settings = settings
         self._armed = None
         return rate
+
+    def _sync_adc_gain(self, adc_inputs: int, channels, ranges, fullscale=None) -> None:
+        """Write the HMCAD1511 full scale and fine gains of the gain match (stage 106)."""
+        if fullscale is None:
+            fullscale = self.gain_match.fullscale_code(channels, ranges, adc_inputs)
+        if fullscale != self._fullscale:
+            self.adc(0x55, fullscale)
+            self._fullscale = fullscale
+        fine = self.gain_match.codes(adc_inputs) if adc_inputs < 4 else (0,) * 8
+        if fine != self._fine:
+            for register, value in fine_gain_writes(fine):
+                self.adc(register, value)
+            self._fine = fine
+
+    def stream_gains(self, ranges, adc_inputs: int, order, channels,
+                     channel_gain: bool = True) -> tuple:
+        """cmd 0x1E gains. A channel with a gain match: the rest that the shared full scale
+        code, the second ADC input, and the extra factor leave, if it is EXTRA_GAIN_MIN or more
+        (else x1). A channel without a match: the table ratio (stage 105). With
+        channel_gain=False: all x1."""
+        if adc_inputs == 4 or not channel_gain:
+            return (AMPLITUDE_UNITY,) * 4
+        used = self.gain_match.fullscale_code(channels, ranges, adc_inputs)
+        gains = []
+        for k, ch in enumerate(stream_channels(adc_inputs, order)):
+            if self.gain_match.has(ch, adc_inputs):
+                factor = self.gain_match.stream_factor(ch, ranges, adc_inputs, used,
+                                                       second=adc_inputs == 2 and k >= 2)
+                gains.append(AMPLITUDE_UNITY if abs(factor - 1) < EXTRA_GAIN_MIN
+                             else round(AMPLITUDE_UNITY * factor))
+            else:
+                gains.append(self.amplitude.gain(ch, ranges[ch], adc_inputs))
+        return tuple(gains)
 
     def dac_offset(self, channel: int, volts_per_div: float, adc_inputs: int,
                    multiplier: int) -> int:
@@ -440,6 +511,204 @@ class Scope:
             self._send_offsets(settings.ranges, self.adc_inputs, multiplier, force=False)
             self._sleep(0.01)
             self.capture(trigger)
+
+    # Gain match
+
+    def calibrate_gain(self, progress: Callable[[str], None] | None = None) -> GainMatch:
+        """Measure the gain match with the probe compensation output on one or more inputs.
+
+        Find the channels and range groups with a usable square wave. For 1 and 2 ADC inputs:
+        find the full scale code of each that gives the 25 MSa/s amplitude, then the fine gain
+        code of each branch (a second signal channel gives the second ADC input). Check the
+        result. Return the match and use it. Save it with GainMatch.save(). Raise CaptureError
+        if no input has a usable signal.
+        """
+        report = progress or (lambda text: None)
+        old = self.gain_match
+        match = GainMatch(self.device_id)
+        self.gain_match = match
+        try:
+            found = self._find_signals()
+            if not found:
+                raise CaptureError("No input has a usable square wave. Connect a probe to the "
+                                   "compensation output (1.5 to 8 divisions at a range).")
+            report("Signal found: " + ", ".join(
+                f"CH{ch + 1} {v:g} V/div" for (ch, _), (v, _, _) in sorted(found.items())))
+            refs = {}
+            for (ch, group), (volts, low, high) in sorted(found.items()):
+                refs[(ch, group)] = self._phase_amplitudes(
+                    ch, (ch,), GAIN_REFERENCE_RATE, volts, round((low + high) / 2)).mean()
+            for adc_inputs, rate in GAIN_MODES:
+                slopes = {}
+                for (ch, group), (volts, low, high) in sorted(found.items()):
+                    slopes[(ch, group)] = self._match_fullscale(
+                        match, ch, group, adc_inputs, rate, volts, round((low + high) / 2),
+                        refs[(ch, group)])
+                self._match_branches(match, adc_inputs, rate, found, report)
+                # The branch codes move the mean a little, and the fit is a line: refine.
+                for (ch, group), (volts, low, high) in sorted(found.items()):
+                    self._refine_fullscale(match, ch, group, adc_inputs, rate, volts,
+                                           round((low + high) / 2), refs[(ch, group)],
+                                           slopes[(ch, group)])
+            for (ch, group), (volts, low, high) in sorted(found.items()):
+                level = round((low + high) / 2)
+                for adc_inputs, rate in GAIN_MODES:
+                    p = self._phase_amplitudes(ch, (ch,), rate, volts, level)
+                    match.residual[(ch, group, adc_inputs)] = (
+                        (p.mean() / refs[(ch, group)] - 1) * 100, p.max() - p.min())
+                report(f"CH{ch + 1} {volts:g} V/div: " + ", ".join(
+                    f"{rate / 1e6:g} MSa/s {match.residual[(ch, group, n)][0]:+.2f} %, "
+                    f"full scale {match.fullscale[(ch, group, n)]}, core spread "
+                    f"{match.residual[(ch, group, n)][1]:.2f} codes"
+                    for n, rate in GAIN_MODES))
+        except BaseException:
+            self.gain_match = old
+            self.settings = None
+            raise
+        self.settings = None
+        return match
+
+    def _find_signals(self) -> dict:
+        """Return {(channel, group): (volts per div, low code, high code)} of usable signals."""
+        found = {}
+        for group, candidates in GAIN_CANDIDATES.items():
+            for volts in candidates:
+                self.apply(Settings((volts,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3)))
+                trigger = Trigger(source=0, auto=True)
+                self.capture(trigger)
+                frames = [self.capture(trigger) for _ in range(2)]
+                for ch in range(4):
+                    data = sorted(b"".join(f.data[ch] for f in frames))
+                    low, high = data[len(data) // 20], data[len(data) * 19 // 20]
+                    near = sum(1 for c in data if abs(c - low) <= 3 or abs(c - high) <= 3)
+                    divisions = (high - low) / 25
+                    usable = (data[0] > 0 and data[-1] < 255 and near > 0.8 * len(data)
+                              and GAIN_USABLE[0] <= divisions <= GAIN_USABLE[1])
+                    best = found.get((ch, group))
+                    if usable and (best is None or high - low > best[2] - best[1]):
+                        found[(ch, group)] = (volts, low, high)
+        return found
+
+    def _match_fullscale(self, match, ch, group, adc_inputs, rate, volts, level, ref) -> None:
+        """Full scale code from two points (the default, and 10 codes below)."""
+        default = FULL_SCALE[adc_inputs]
+        a0 = self._phase_amplitudes(ch, (ch,), rate, volts, level, channel_gain=False,
+                                    fullscale=default).mean()
+        a1 = self._phase_amplitudes(ch, (ch,), rate, volts, level, channel_gain=False,
+                                    fullscale=default - 10).mean()
+        per_code = (a1 / a0 - 1) / 10 or FULL_SCALE_STEP
+        wanted = default - (ref / a0 - 1) / per_code
+        code = max(FULL_SCALE_LIMIT[0], min(FULL_SCALE_LIMIT[1], round(wanted)))
+        match.fullscale[(ch, group, adc_inputs)] = code
+        match.extra.pop((ch, group, adc_inputs), None)
+        return per_code
+
+    def _refine_fullscale(self, match, ch, group, adc_inputs, rate, volts, level, ref,
+                          per_code) -> None:
+        """One more step from the code of the fit, then the extra factor for a rest that the
+        code limits leave."""
+        key = (ch, group, adc_inputs)
+        amp = self._phase_amplitudes(ch, (ch,), rate, volts, level, channel_gain=False,
+                                     fullscale=match.fullscale[key]).mean()
+        wanted = match.fullscale[key] - (ref / amp - 1) / per_code
+        code = max(FULL_SCALE_LIMIT[0], min(FULL_SCALE_LIMIT[1], round(wanted)))
+        if code != match.fullscale[key]:
+            match.fullscale[key] = code
+            amp = self._phase_amplitudes(ch, (ch,), rate, volts, level, channel_gain=False,
+                                         fullscale=code).mean()
+        if abs(ref / amp - 1) >= EXTRA_GAIN_MIN:
+            match.extra[key] = ref / amp
+
+    def _match_branches(self, match, adc_inputs, rate, found, report) -> None:
+        keys = sorted(found, key=lambda k: (k[1] != 7, k))
+        a, group = keys[0]
+        volts, low, high = found[(a, group)]
+        second = [ch for (ch, g) in found if g == group and ch > a]
+        match.branch[adc_inputs] = [0] * 8
+        for _ in range(GAIN_PASSES):
+            # The branches belong to the ADC: use the mean of all signal channels of the group.
+            deviation = {0: [0.0] * 8}
+            firsts = [a] + second
+            for ch in firsts:
+                _, low_c, high_c = found[(ch, group)]
+                p = self._phase_amplitudes(ch, (ch,), rate, volts, round((low_c + high_c) / 2),
+                                           channel_gain=False)
+                deviation[0] = [d + (v / p.mean() - 1) / len(firsts)
+                                for d, v in zip(deviation[0], p)]
+            if adc_inputs == 2 and second:
+                b = second[0]
+                _, low_b, high_b = found[(b, group)]
+                p = self._phase_amplitudes(b, (a, b), rate, volts, round((low_b + high_b) / 2),
+                                           channel_gain=False, source=a)
+                deviation[1] = list(p / p.mean() - 1)
+            errors = branch_errors(adc_inputs, deviation)
+            codes = match.branch[adc_inputs]
+            for k in range(8):
+                codes[k] = max(FINE_GAIN_LIMIT[0], min(FINE_GAIN_LIMIT[1],
+                               codes[k] - round(errors[k] / FINE_GAIN_STEP)))
+            if max(map(abs, errors)) < 0.001:
+                break
+        if adc_inputs == 2 and second:
+            b = second[0]
+            _, low_b, high_b = found[(b, group)]
+            level = round((low_b + high_b) / 2)
+            code = match.fullscale[(b, group, 2)]
+            alone = self._phase_amplitudes(b, (b,), rate, volts, level, channel_gain=False,
+                                           fullscale=code).mean()
+            paired = self._phase_amplitudes(b, (a, b), rate, volts, level, channel_gain=False,
+                                            source=a, fullscale=code).mean()
+            match.second = alone / paired
+            report(f"{rate / 1e6:g} MSa/s second ADC input factor {match.second:.4f}")
+        report(f"{rate / 1e6:g} MSa/s branch codes {match.branch[adc_inputs]}")
+
+    def _phase_amplitudes(self, ch: int, chans, rate: float, volts: float, level: int,
+                          channel_gain: bool = True, source: int | None = None,
+                          fullscale: int | None = None):
+        """Amplitude in codes of each sample phase (index mod 8) of channel `ch`, measured
+        GAIN_WINDOW from the rising edges, with the offset DAC dither over one code.
+        `fullscale` replaces the register 0x55 code of the gain match."""
+        import numpy as np
+
+        chans = tuple(chans)
+        depth = depths_for(lane_count(chans))[-1]
+        self.apply(Settings((volts,) * 4, ("DC",) * 4, rate, depth, chans))
+        # apply() sends nothing for the same settings, so write the gain values here.
+        self._sync_adc_gain(self.adc_inputs, chans, self.settings.ranges, fullscale)
+        order = chans + tuple(c for c in range(4) if c not in chans)
+        gains = self.stream_gains(self.settings.ranges, self.adc_inputs, order, chans,
+                                  channel_gain)
+        if gains != self._gains:
+            self._cmd(gain_packet(gains))
+            self._gains = gains
+        trigger = Trigger(source=ch if source is None else source, level=level, auto=False)
+        a, b = (round(t * self.rate) for t in GAIN_WINDOW)
+        step = self.calibration.codes_per_step(ch, volts, self.adc_inputs)
+        base = self._dacs[ch]
+        high, low, count = np.zeros(8), np.zeros(8), 0
+        self.capture(trigger)
+        try:
+            for j in range(GAIN_FRAMES):
+                self._cmd(struct.pack("<BBH", OFFSET_COMMAND[ch], 0,
+                                      min(0xFFFF, max(0, base + round((j / GAIN_FRAMES - 0.5)
+                                                                      / step)))))
+                frame = self.capture(trigger)
+                x = np.frombuffer(frame.data[frame.channels.index(ch)], np.uint8).astype(float)
+                t = frame.trigger_index
+                if t is None or t - b < 0 or t + b > x.size:
+                    continue
+                h, lo = x[t + a:t + b], x[t - b:t - a]
+                if h.mean() <= lo.mean():
+                    continue  # A falling edge: not usable.
+                for phase in range(8):
+                    high[phase] += h[(phase - (t + a)) % 8::8].mean()
+                    low[phase] += lo[(phase - (t - b)) % 8::8].mean()
+                count += 1
+        finally:
+            self._cmd(struct.pack("<BBH", OFFSET_COMMAND[ch], 0, base))
+        if count < GAIN_FRAMES // 2:
+            raise CaptureError(f"CH{ch + 1}: too few frames with a rising edge at "
+                               f"{rate / 1e6:g} MSa/s.")
+        return (high - low) / count
 
     # Capture
 

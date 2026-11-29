@@ -164,3 +164,98 @@ def test_zero_trim_damaged_file_raises(tmp_path, text):
 def test_default_trim_path(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert default_trim_path() == tmp_path / "hantek6254" / "zero-trim.json"
+
+
+# Stage 106: gain match.
+
+from hantek6254.device.calibration import (  # noqa: E402
+    GainMatch,
+    branch_errors,
+    default_gain_path,
+    fine_gain_writes,
+)
+
+
+def test_fine_gain_writes_two_complement_and_limits():
+    writes = fine_gain_writes([1, -1, 63, -64, 100, -100, 0, 5])
+    assert writes == [(0x34, 1 | 0x7F << 8), (0x35, 63 | 0x40 << 8), (0x36, 63 | 0x40 << 8),
+                      (0x37, 0 | 5 << 8)]
+
+
+def test_branch_errors_map():
+    phases = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+    # 1 ADC input: branch 1-8 = phase 0, 2, 5, 7, 3, 1, 6, 4.
+    assert branch_errors(1, {0: phases}) == pytest.approx([0.0, 0.2, 0.5, 0.7, 0.3, 0.1, 0.6, 0.4])
+    # 2 ADC inputs: branch 1 = phases 0 and 4 of input 0; branches 5-8 are input 1.
+    errors = branch_errors(2, {0: phases})
+    assert errors[:4] == pytest.approx([0.2, 0.4, 0.3, 0.5]) and errors[4:] == [0.0] * 4
+    errors = branch_errors(2, {0: phases, 1: [1.0] * 8})
+    assert errors[4:] == pytest.approx([1.0] * 4)
+
+
+def match_example():
+    match = GainMatch("DSO X")
+    match.branch = {1: [1, 2, 3, 4, 5, 6, 7, 8], 2: [0, -64, 63, 0, 0, 0, 0, 1]}
+    match.fullscale = {(0, 7, 1): 2, (0, 7, 2): 47, (1, 7, 2): 43, (1, 5, 2): 40}
+    match.extra = {(0, 7, 1): 0.99}
+    match.second = 1.004
+    return match
+
+
+def test_gain_match_lookup():
+    match = match_example()
+    ranges = (0.5, 0.05, 1.0, 1.0)
+    assert match.codes(1) == (1, 2, 3, 4, 5, 6, 7, 8) and match.codes(4) == (0,) * 8
+    assert match.has(0, 1) and not match.has(1, 1) and not match.has(2, 2)
+    # Group 9 (2 V/div) and group 5 without a value use group 7.
+    assert match.fullscale_code((0,), (2.0,) * 4, 1) == 2
+    assert match.fullscale_code((1,), ranges, 2) == 40
+    assert match.fullscale_code((0, 1), ranges, 2) == round((47 + 40) / 2)
+    assert match.fullscale_code((2,), ranges, 2) == 48 and match.fullscale_code((0,), ranges, 4) == 63
+    assert match.extra_factor(0, 0.5, 1) == 0.99 and match.extra_factor(1, 0.5, 2) == 1.0
+    # CH2 (code 40) with the shared code 44, on the second input.
+    factor = match.stream_factor(1, ranges, 2, 44, second=True)
+    assert factor == pytest.approx((1 + 0.0024 * 4) * 1.004)
+    assert match.stream_factor(3, ranges, 2, 44, second=False) == 1.0
+
+
+def test_gain_match_json_merge_and_load(tmp_path):
+    match = match_example()
+    path = tmp_path / "g.json"
+    match.save(path)
+    loaded = GainMatch.load(path, "DSO X")
+    assert (loaded.branch, loaded.fullscale, loaded.extra, loaded.second) == (
+        match.branch, match.fullscale, match.extra, match.second)
+    assert len(GainMatch.load(path, "DSO Y")) == 0 and len(GainMatch.load(tmp_path / "n", "")) == 0
+    newer = GainMatch("DSO X")
+    newer.branch = {1: [0] * 8}
+    newer.fullscale = {(2, 7, 1): 10, (0, 7, 1): 5}
+    merged = newer.merge(match)
+    assert merged.branch == {1: [round((c + 0) / 2) for c in match.branch[1]], 2: match.branch[2]}
+    assert merged.fullscale[(0, 7, 1)] == 5 and merged.fullscale[(1, 7, 2)] == 43
+    assert (0, 7, 1) not in merged.extra and merged.second == 1.004
+
+
+@pytest.mark.parametrize("change", [
+    {"version": 1},
+    {"branch": {"1": [0] * 7}},
+    {"branch": {"3": [0] * 8}},
+    {"branch": {"1": [64] + [0] * 7}},
+    {"fullscale": [[0, 6, 1, 3]]},
+    {"fullscale": [[0, 7, 1, 64]]},
+    {"extra": [[0, 7, 1, 1.5]]},
+    {"second": 1.2},
+])
+def test_gain_match_damaged_file_raises(tmp_path, change):
+    import json as json_module
+    data = json_module.loads(match_example().to_json())
+    data.update(change)
+    path = tmp_path / "g.json"
+    path.write_text(json_module.dumps(data), encoding="utf-8")
+    with pytest.raises(CalibrationError):
+        GainMatch.load(path, "DSO X")
+
+
+def test_default_gain_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert default_gain_path() == tmp_path / "hantek6254" / "gain-match.json"

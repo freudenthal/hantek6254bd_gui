@@ -533,3 +533,38 @@ def test_zero_calibration_command_saves_trim(tmp_path):
     lines.clear()
     assert zero_calibration(tmp_path / "other.json", factory=failing, out=lines.append) == 1
     assert "failed" in lines[-1] and not (tmp_path / "other.json").exists()
+
+
+def test_gain_calibration_command_merges(tmp_path):
+    from hantek6254.device.calibration import GainMatch
+    from hantek6254.gui.app import gain_calibration
+
+    old = GainMatch("DSO X")
+    old.fullscale = {(2, 7, 1): 9}
+    path = tmp_path / "gain-match.json"
+    old.save(path)
+
+    class FakeScope:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def calibrate_gain(self, progress):
+            progress("Signal found: CH1 0.5 V/div")
+            match = GainMatch("DSO X")
+            match.fullscale = {(0, 7, 1): 3}
+            return match
+
+    lines = []
+    assert gain_calibration(path, factory=FakeScope, out=lines.append) == 0
+    merged = GainMatch.load(path, "DSO X")
+    assert merged.fullscale == {(0, 7, 1): 3, (2, 7, 1): 9}
+    assert "Saved 2 channel and range factors" in lines[-1]
+
+    def failing():
+        raise DeviceNotFound("No Hantek 6254BD found.")
+
+    assert gain_calibration(tmp_path / "x.json", factory=failing, out=lines.append) == 1
+    assert not (tmp_path / "x.json").exists()
