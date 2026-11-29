@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
+from ..device.generator import GeneratorSettings
 from ..device.scope import Frame, Settings, Trigger
 
 
@@ -24,3 +25,4 @@ class ScopeDevice(Protocol):
     def capture(self, trigger: Trigger, timeout: float = 3.0,
                 interval: float = 0.006) -> Frame: ...
     def read_frozen(self, address: int) -> tuple[bytes, ...]: ...
+    def set_generator(self, settings: GeneratorSettings) -> None: ...

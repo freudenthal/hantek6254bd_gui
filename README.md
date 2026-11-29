@@ -14,6 +14,8 @@ This version is not complete.
 * Measurements, cursors, record files (save and open), and CSV export are available.
 * Zero calibration and gain match commands correct the offset and gain (see Accuracy).
 * A desktop shortcut starts the application with one click.
+* The signal generator output can be set from Python (see Signal generator). The window has
+  no generator controls yet.
 
 ## Requirements
 
@@ -217,6 +219,35 @@ gain of the second, third, and fourth channel when two or more channels are on.
 The command saves the result in `%LOCALAPPDATA%\hantek6254\gain-match.json`. The application
 uses it for the same scope only. An input with no match uses the values of the other inputs
 (4 ADC inputs) or the amplitude table correction (500 MSa/s and 1 GSa/s).
+
+### Signal generator
+
+The scope has a signal generator output ("Gen Out"). The window has no controls for it yet. Set
+it from Python, in the project folder (`uv run python`):
+
+```python
+from hantek6254.device import GeneratorSettings, Scope
+
+with Scope() as scope:
+    scope.set_generator(GeneratorSettings("sine", frequency=1000, amplitude=1.0, offset=0.0,
+                                          enabled=True))
+```
+
+* `wave`: `"sine"`, `"square"`, `"ramp"`, or `"dc"`.
+* `frequency`: more than 0 Hz, up to 25 MHz. Above about 2 MHz the amplitude falls (−13 dB at
+  25 MHz, measured with the output on CH1).
+* `amplitude`: the peak from the offset (half of Vpp), 0 to 3.5 V. `offset`: −3.5 to 3.5 V.
+  Amplitude + |offset| must not be more than 3.5 V. For `"dc"`, the output is the offset.
+* `duty`: 0.01 to 0.99. Square: the high part of the period. Ramp: the rising part (0.5 gives
+  a triangle).
+* `enabled=False` switches the output off.
+
+The output stays on when the application closes, also after the scope is opened again. To
+stop it, send the settings with `enabled=False`.
+
+Accuracy, measured on one scope with the output on CH1: frequency +0.025 %; amplitude 3–8 %
+low; offset about 3.5 % high. The cause can be the generator or the scope gain; no outside
+reference was used.
 
 ## Install the WinUSB driver for the real scope
 

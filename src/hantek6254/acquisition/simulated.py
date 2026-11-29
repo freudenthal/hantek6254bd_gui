@@ -14,6 +14,7 @@ from typing import Callable, Sequence
 import numpy as np
 
 from ..device.calibration import Calibration
+from ..device.generator import GeneratorSettings
 from ..device.scope import CaptureError, Frame, Scope, Settings, SettingsError, Trigger
 from .decode import CENTER, CODES_PER_DIV
 
@@ -75,6 +76,7 @@ class SimulatedScope:
         self._armed: Trigger | None = None
         self._last: Frame | None = None
         self._address = 0
+        self.generator: GeneratorSettings | None = None
 
     # Life cycle
 
@@ -111,6 +113,12 @@ class SimulatedScope:
         self.lanes, self.rate, self.depth = lanes, rate, settings.depth
         self._armed = None
         return rate
+
+    def set_generator(self, settings: GeneratorSettings) -> None:
+        """Check and keep the generator settings. The simulator has no generator output."""
+        self._need_open()
+        settings.validate()
+        self.generator = settings
 
     # Capture
 

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from ..usb.transport import CHIP_ADC, Transport, TransportError
+from . import generator as gen
 from .calibration import (
     AMPLITUDE_RANGE,
     AMPLITUDE_UNITY,
@@ -218,6 +219,9 @@ class Scope:
         """File of the gain match (see calibrate_gain()). None: no match."""
         self.gain_match = GainMatch()
         self.device_id = ""
+        self.dds_scale = 1.0
+        """Generator amplitude scale from EEPROM 0x15E0 (see generator.dds_scale())."""
+        self.fpga_version: int | None = None
         self._reset_state()
 
     def _reset_state(self):
@@ -234,6 +238,10 @@ class Scope:
         self._dacs: list[int | None] = [None] * 4
         self._fine = (0,) * 8
         self._fullscale = FULL_SCALE[4]
+        self.generator: gen.GeneratorSettings | None = None
+        """Last generator settings sent. None: not known (the output keeps its state when the
+        application closes, and the start-up does not change it)."""
+        self._wave_key = None
 
     # Life cycle
 
@@ -256,6 +264,9 @@ class Scope:
             self.device_id = " ".join("".join(chr(b) if 32 <= b < 127 else " "
                                               for b in raw_id).split())
             self.zero_trim = ZeroTrim(device=self.device_id)
+            self.dds_scale = gen.dds_scale(bytes(getattr(self.transport, "unknown_info", b"")
+                                                 or b""))
+            self.fpga_version = getattr(self.transport, "fpga_version", None)
             if self.zero_trim_path is not None:
                 try:
                     self.zero_trim = ZeroTrim.load(self.zero_trim_path, self.device_id)
@@ -276,6 +287,38 @@ class Scope:
     def close(self) -> None:
         self.transport.close()
         self._reset_state()
+
+    # Signal generator (stage 120)
+
+    def set_generator(self, settings: gen.GeneratorSettings) -> None:
+        """Set the generator output. Sends only what changed since the last call: the
+        parameters (frequency, amplitude, offset), the wave table (wave or duty), and on/off.
+        The first call after open() sends all."""
+        settings.validate()
+        old = self.generator
+        commands: list[bytes] = []
+        if not settings.enabled:
+            if old is None or old.enabled:
+                commands.append(gen.cmd_on_off(False))
+        else:
+            if old is None or self._wave_key is None:
+                commands.append(gen.cmd_control(0))
+            if old is None or not old.enabled or (old.frequency, old.amplitude, old.offset,
+                                                   old.wave) != (settings.frequency,
+                                                                 settings.amplitude,
+                                                                 settings.offset,
+                                                                 settings.wave):
+                commands.append(gen.cmd_parameters(settings, self.dds_scale))
+            if settings.wave_key() != self._wave_key:
+                commands += gen.cmd_download(gen.wave_points(*settings.wave_key()),
+                                             self.fpga_version, self.dds_scale)
+            if old is None or not old.enabled:
+                commands.append(gen.cmd_on_off(True))
+        for command in commands:
+            self._cmd(command)
+        if settings.enabled:
+            self._wave_key = settings.wave_key()
+        self.generator = settings
 
     # Low-level helpers
 
