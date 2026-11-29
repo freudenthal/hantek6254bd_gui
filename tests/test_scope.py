@@ -32,11 +32,11 @@ class Clock:
         return self.now
 
 
-def make_scope(dev=None):
+def make_scope(dev=None, **options):
     dev = dev or scope_device()
     clock = Clock()
     transport = Transport(backend=object(), finder=finder_for(dev), sleep=clock.sleep)
-    return Scope(transport, sleep=clock.sleep, clock=clock), dev, clock
+    return Scope(transport, sleep=clock.sleep, clock=clock, **options), dev, clock
 
 
 def writes(dev, start=0):
@@ -386,3 +386,157 @@ def test_trigger_index_matches_measured_edge(lanes, depth, rate, falling, start,
     multiplier = max(1, round(rate / 125e6))
     index = trigger_index(trig, end, start, phase, lanes, rate, after, falling, multiplier)
     assert abs(index - crossing) <= 1
+
+
+# Stage 105: amplitude table (cmd 0x1E) and zero trim.
+
+from hantek6254.device.calibration import ZeroTrim, gain_packet  # noqa: E402
+from hantek6254.device.scope import Frame  # noqa: E402
+
+DEVICE_ID = "DSO 6000 V1.00"
+
+
+def amplitude_reply(values):
+    """values maps (channel, entry) to the words for 1, 2, and 4 ADC inputs."""
+    words = [1024] * 288
+    for (ch, entry), triple in values.items():
+        words[(ch * 12 + entry) * 6:(ch * 12 + entry) * 6 + 3] = triple
+    return struct.pack("<289H", *words, 0xFACF)
+
+
+def test_open_reads_amplitude_table_and_device_id():
+    scope, dev, _ = opened()
+    assert ("ctrl_in", 0xA2, 0x1B00, 0, 578) in dev.log
+    # The fake device answers zeros: no signature, so the gains are x1.
+    assert not scope.amplitude.valid
+    assert scope.device_id == DEVICE_ID and len(scope.zero_trim) == 0
+
+
+def test_apply_sends_stream_gains_for_one_and_two_adc_inputs():
+    dev = scope_device()
+    dev.ctrl_replies[(0xA2, 0x1B00)] = amplitude_reply(
+        {(0, 7): (1145, 1076, 1059), (1, 7): (1126, 1071, 1042)})
+    scope, dev, _ = make_scope(dev)
+    scope.open()
+    assert scope.amplitude.valid
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
+    out = writes(dev, n)
+    g1 = round(1024 * 1145 / 1059)
+    before, after = capture_window(4096, 1, 1e9)
+    assert out[-3:] == [gain_packet((g1,) * 4), struct.pack("<BBI", 0x0F, 0, 0),
+                        struct.pack("<BBIHIH", 0x10, 0, before, 0, after, 0)]
+    # Two channels at 500 MSa/s: streams 0, 1 hold CH1 and 2, 3 hold CH2.
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 5e8, 4096, (0, 1)))
+    a, b = round(1024 * 1076 / 1059), round(1024 * 1071 / 1042)
+    assert gain_packet((a, a, b, b)) in writes(dev, n)
+    # Four ADC inputs: x1 again.
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1)))
+    assert gain_packet((1024,) * 4) in writes(dev, n)
+    n = len(dev.log)
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 2e6, 4096, (0, 1)))
+    assert all(w[0] != 0x1E for w in writes(dev, n))
+
+
+def trim_file(tmp_path, entries, device=DEVICE_ID):
+    trim = ZeroTrim(device=device)
+    for ch, volts, multiplier, steps in entries:
+        trim.set(ch, volts, multiplier, steps)
+    path = tmp_path / "zero-trim.json"
+    trim.save(path)
+    return path
+
+
+def test_zero_trim_adds_to_midpoint_and_follows_multiplier(tmp_path):
+    path = trim_file(tmp_path, [(0, 1.0, 1, 40), (0, 1.0, 2, -25), (3, 1.0, 1, 7)])
+    scope, dev, _ = make_scope(zero_trim_path=path)
+    scope.open()
+    assert len(scope.zero_trim) == 3
+    w = table_words(dev)
+    n = len(dev.log)
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3)))
+    out = writes(dev, n)
+    assert struct.pack("<BBH", 0, 0, midpoint(w, 96 + 4) + 40) in out
+    assert struct.pack("<BBH", 4, 0, midpoint(w, 432 + 96 + 4) + 7) in out
+    # 250 MSa/s: multiplier 2. Only the changed offsets are sent again.
+    n = len(dev.log)
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 2.5e8, 4096, (0, 1, 2, 3)))
+    assert writes(dev, n) == [
+        struct.pack("<BBH", 0, 0, midpoint(w, 96 + 4) - 25),
+        struct.pack("<BBH", 4, 0, midpoint(w, 432 + 96 + 4)),
+        struct.pack("<BBI", 0x0F, 0, 0),
+        struct.pack("<BBIHIH", 0x10, 0, *capture_window(4096, 4, 2.5e8)[:1], 0,
+                    capture_window(4096, 4, 2.5e8)[1], 0)]
+
+
+def test_zero_trim_of_another_scope_is_not_used(tmp_path):
+    path = trim_file(tmp_path, [(0, 1.0, 1, 40)], device="DSO 6000 OTHER")
+    scope, _, _ = make_scope(zero_trim_path=path)
+    scope.open()
+    assert len(scope.zero_trim) == 0
+
+
+def test_damaged_zero_trim_raises_and_closes(tmp_path):
+    path = tmp_path / "zero-trim.json"
+    path.write_text("{", encoding="utf-8")
+    scope, _, _ = make_scope(zero_trim_path=path)
+    with pytest.raises(CaptureError, match="damaged"):
+        scope.open()
+    assert not scope.transport.is_open
+
+
+def model_capture(scope, error0, gain=0.9, span=None):
+    """Replace capture(): the zero error moves with the DAC by gain x the predicted step."""
+    base = {}
+
+    def capture(trigger):
+        data = []
+        for ch in scope.channels:
+            volts = scope.settings.ranges[ch]
+            key = (ch, volts, scope.multiplier)
+            mid = scope.calibration.midpoint(ch, volts, scope.adc_inputs)
+            base.setdefault(key, mid)
+            step = scope.calibration.codes_per_step(ch, volts, scope.adc_inputs)
+            mean = 128 + error0(ch, volts) + (scope._dacs[ch] - base[key]) * step * gain
+            low = int(mean // 1)
+            high_count = round((mean - low) * 4096)
+            data.append(bytes([low + 1]) * high_count + bytes([low]) * (4096 - high_count))
+        return Frame(tuple(data), scope.channels, scope.rate, 4096, False, None, 0,
+                     scope.settings)
+
+    scope.capture = capture
+
+
+def test_calibrate_zero_converges(tmp_path):
+    dev = scope_device()
+    # A table with a real DAC span (pair 13000, 44000) for every block.
+    words = []
+    for _ in range(4):
+        block = [0] * 144
+        for start in (60, 96, 132):
+            block[start:start + 6] = [13000, 44000] * 3
+        words += block
+    dev.ctrl_replies[(0xA2, 0x1600)] = struct.pack("<577H", *words, 0xFBCF)
+    scope, dev, _ = make_scope(dev)
+    scope.open()
+    model_capture(scope, lambda ch, v: (0.003 / v) * (1 + ch / 10) * 25 / 10)
+    lines = []
+    trim = scope.calibrate_zero(lines.append)
+    assert len(lines) == 8  # multipliers 1, 2 (4 channels), 4 (2 sets), 8 (4 sets)
+    assert len(trim.residual) == 4 * 12 * 4
+    assert max(abs(e) for e in trim.residual.values()) <= 0.25
+    assert trim.get(0, 0.002, 8) < 0 and trim.device == DEVICE_ID
+    assert scope.zero_trim is trim and scope.settings is None
+    trim.save(tmp_path / "t.json")
+    assert ZeroTrim.load(tmp_path / "t.json", DEVICE_ID).steps == trim.steps
+
+
+def test_calibrate_zero_rejects_a_connected_input():
+    scope, dev, _ = opened()
+    model_capture(scope, lambda ch, v: 80.0 if ch == 1 else 0.0)
+    old = scope.zero_trim
+    with pytest.raises(CaptureError, match="CH2 is not at 0 V"):
+        scope.calibrate_zero(channels=(1,))
+    assert scope.zero_trim is old

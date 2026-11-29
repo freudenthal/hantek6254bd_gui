@@ -32,10 +32,12 @@ REQ_INFO = 0xA2
 INFO_ID_STRING = 0x1580
 INFO_UNKNOWN = 0x15E0
 INFO_CALIBRATION = 0x1600
+INFO_AMPLITUDE = 0x1B00
 
 ID_STRING_LENGTH = 71
 UNKNOWN_INFO_LENGTH = 8
 CALIBRATION_LENGTH = 1154
+AMPLITUDE_LENGTH = 578
 REPLY_LENGTH = 512
 
 BEGIN_COMMAND = bytes([0x0F, 0x03, 0x03, 0x03, 0, 0, 0, 0, 0, 0])
@@ -258,7 +260,8 @@ class Transport:
         self.reset_reply = self.bulk_read(REPLY_LENGTH)
         self.id_string = self.ctrl_in(REQ_INFO, INFO_ID_STRING, 0, ID_STRING_LENGTH)
         self.begin_command()
-        # Purpose unknown. hantek6254bd-mac reads it, so the scope can expect it.
+        # Signal generator (DDS) calibration: the vendor SDK reads it in dsoGetDDSCali (stage
+        # 105). hantek6254bd-mac reads it here, so the scope can expect it.
         self.unknown_info = self.ctrl_in(REQ_INFO, INFO_UNKNOWN, 0, UNKNOWN_INFO_LENGTH)
         self.wake()
 
@@ -268,6 +271,14 @@ class Transport:
         if len(data) != CALIBRATION_LENGTH:
             raise TransportError(
                 f"Incomplete calibration table: {len(data)} of {CALIBRATION_LENGTH} bytes.")
+        return data
+
+    def read_amplitude_table(self) -> bytes:
+        """Return the raw amplitude table: 578 bytes, 289 LE uint16 words (stage 105)."""
+        data = self.ctrl_in(REQ_INFO, INFO_AMPLITUDE, 0, AMPLITUDE_LENGTH)
+        if len(data) != AMPLITUDE_LENGTH:
+            raise TransportError(
+                f"Incomplete amplitude table: {len(data)} of {AMPLITUDE_LENGTH} bytes.")
         return data
 
     @property

@@ -501,3 +501,35 @@ def test_app_opens_record_argument(qapp, monkeypatch):
     assert app.main(["--simulated", "r.hk6254"]) == 0
     assert windows[0].opened == ["r.hk6254"]
     assert app.main(["--simulated"]) == 0 and windows[1].opened == []
+
+
+def test_zero_calibration_command_saves_trim(tmp_path):
+    from hantek6254.device.calibration import ZeroTrim
+    from hantek6254.gui.app import zero_calibration
+
+    class FakeScope:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def calibrate_zero(self, progress):
+            progress("1 MSa/s, CH 1: ...")
+            trim = ZeroTrim(device="DSO X")
+            trim.set(0, 0.002, 1, -80)
+            trim.residual = {(0, 0, 1): -0.1}
+            return trim
+
+    lines = []
+    path = tmp_path / "zero-trim.json"
+    assert zero_calibration(path, factory=FakeScope, out=lines.append) == 0
+    assert ZeroTrim.load(path, "DSO X").get(0, 0.002, 1) == -80
+    assert "Disconnect all four inputs" in lines[0] and "Saved 1 points" in lines[-1]
+
+    def failing():
+        raise DeviceNotFound("No Hantek 6254BD found.")
+
+    lines.clear()
+    assert zero_calibration(tmp_path / "other.json", factory=failing, out=lines.append) == 1
+    assert "failed" in lines[-1] and not (tmp_path / "other.json").exists()

@@ -136,14 +136,31 @@ These values were measured on one 6254BD with the probe compensation output (0 t
 and open inputs. Other units can be different.
 
 * **Voltage** — at 0.5 to 10 V/div the amplitude is correct within the resolution (2.000 V at
-  1 V/div). Up to 250 MSa/s the sample rate does not change the amplitude. At 500 MSa/s the
-  amplitude is up to 1 % low. At 1 GSa/s it is about 6 % low.
-* **Zero level** — at 20 mV/div and below, the zero level is too high by about 2 to 3 mV (at
-  2 mV/div, more than 1 division). At 0.2 and 2 V/div it can be up to 3 codes (0.12 division)
-  high. At the other ranges it is correct within 1 code.
+  1 V/div). Up to 250 MSa/s the sample rate does not change the amplitude. At 500 MSa/s and
+  1 GSa/s the application uses the amplitude table in the scope memory. The amplitude is then
+  within −0.2 to +2.6 % of the low-rate value (without the table: up to 7.7 % low). At these
+  two rates, neighbouring samples can differ by up to 2 % (ADC core mismatch).
+* **Zero level** — without a zero calibration, the zero level at 20 mV/div and below is too
+  high by about 2 to 3 mV (at 2 mV/div, more than 1 division). After the zero calibration (see
+  below) it is within 0.3 code (0.012 division) at 20 mV/div and above, and within about 0.3 mV
+  at 2 to 10 mV/div.
 * **Time** — all sample rates agree within 0.001 %. The trigger point (time 0) is within 1
   sample of the edge up to 250 MSa/s, and within 3 samples at 500 MSa/s and 1 GSa/s.
 * **Bandwidth** — not measured.
+
+### Zero calibration
+
+Do this one time for each scope, and again if the zero level moves (for example after a long
+time or at a very different room temperature).
+
+1. Connect the scope and let it warm up for 15 minutes.
+2. Disconnect all four inputs (no probes, no cables).
+3. Run `uv run hantek6254 --zero-cal` in the `hantek6254` folder. It takes about 1 minute.
+
+The command saves the result in `%LOCALAPPDATA%\hantek6254\zero-trim.json`. The application
+uses it when it opens the scope. The file holds the identification of the scope. The
+application does not use the file with a different scope. If an input is not at 0 V, the
+command stops with a message and saves nothing.
 
 ## Install the WinUSB driver for the real scope
 
