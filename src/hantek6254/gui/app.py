@@ -19,6 +19,7 @@ from ..device.calibration import (
 )
 from ..device.scope import Scope
 from ..usb.transport import TransportError
+from . import launcher
 from .window import MainWindow
 
 
@@ -81,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gain-cal", action="store_true",
                         help="measure the gain at 500 MSa/s and 1 GSa/s with the probe "
                              "compensation output, save it, and exit")
+    parser.add_argument("--install-shortcut", action="store_true",
+                        help="make a desktop and Start menu shortcut (no console) and exit")
+    parser.add_argument("--remove-shortcut", action="store_true",
+                        help="delete the desktop and Start menu shortcut and exit")
     parser.add_argument("record", nargs="?",
                         help="a record file (.hk6254) to open at start")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
@@ -88,7 +93,10 @@ def main(argv: list[str] | None = None) -> int:
         return zero_calibration()
     if args.gain_cal:
         return gain_calibration()
+    if args.install_shortcut or args.remove_shortcut:
+        return shortcut_command(args.install_shortcut)
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setWindowIcon(launcher.app_icon())
     pg.setConfigOptions(antialias=True)
     if args.simulated:
         window = MainWindow(device_factory=SimulatedScope, device_name="Simulated device")
@@ -102,6 +110,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.record:
         window.open_record(args.record)
     return app.exec()
+
+
+def shortcut_command(install: bool, out=print, run=None) -> int:
+    """--install-shortcut and --remove-shortcut. Return the exit code."""
+    kwargs = {} if run is None else {"run": run}
+    try:
+        if install:
+            paths = launcher.install_shortcuts(**kwargs)
+            out("Shortcut made: " + ", ".join(paths))
+        else:
+            paths = launcher.remove_shortcuts(**kwargs)
+            out("Shortcut removed: " + ", ".join(paths) if paths else "No shortcut found.")
+    except OSError as exc:
+        out(f"Shortcut failed: {exc}")
+        return 1
+    return 0
+
+
+def gui_main(argv: list[str] | None = None) -> int:
+    """Entry point of hantek6254-gui.exe (no console): log to a file, and show an error that
+    stops the start or happens in a Qt slot in a message box."""
+    path = launcher.setup_log()
+    launcher.set_app_id()
+    launcher.log.info("Start %s", " ".join(sys.argv))
+
+    def hook(exc_type, exc, tb):
+        launcher.report_error(exc_type, exc, tb, path)
+
+    sys.excepthook = hook
+    try:
+        code = main(argv)
+    except Exception:
+        launcher.report_error(*sys.exc_info(), path)
+        return 1
+    launcher.log.info("Exit %s", code)
+    return code
 
 
 if __name__ == "__main__":

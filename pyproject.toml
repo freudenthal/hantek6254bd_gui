@@ -20,6 +20,9 @@ dependencies = [
 [project.scripts]
 hantek6254 = "hantek6254.gui.app:main"
 
+[project.gui-scripts]
+hantek6254-gui = "hantek6254.gui.app:gui_main"
+
 [build-system]
 requires = ["uv_build>=0.12.18,<0.13.0"]
 build-backend = "uv_build"

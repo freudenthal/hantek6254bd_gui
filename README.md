@@ -12,8 +12,8 @@ This version is not complete.
 * The application operates the real scope: 4 channels, volts per division, coupling, probe
   factor, vertical position, timebase, horizontal position, record length, and an edge trigger.
 * Measurements, cursors, record files (save and open), and CSV export are available.
-* The gain and offset accuracy is not measured yet. At 2 V/div the trace can show an offset of
-  about +0.25 V.
+* Zero calibration and gain match commands correct the offset and gain (see Accuracy).
+* A desktop shortcut starts the application with one click.
 
 ## Requirements
 
@@ -50,6 +50,22 @@ To open a record file at start, add its name:
 ```
 uv run hantek6254 capture.hk6254
 ```
+
+### Start with one click
+
+Make a shortcut on the desktop and in the Start menu, one time:
+
+```
+uv run hantek6254 --install-shortcut
+```
+
+The shortcut "Hantek 6254BD" starts the application with no console window. It uses the
+environment of this folder: if you move or delete the folder, or delete `.venv`, run `uv sync`
+and the command again. `uv run hantek6254 --remove-shortcut` deletes the shortcut.
+
+When the application starts from the shortcut, it writes a log to
+`%LOCALAPPDATA%\hantek6254\hantek6254.log`. If an unexpected error occurs, a message box shows
+it and the log holds the details.
 
 ### Buttons
 
