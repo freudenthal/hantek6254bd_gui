@@ -10,9 +10,8 @@ Hantek DLLs. Thus it operates with Memory Integrity (HVCI) on.
 This version is not complete.
 
 * The application operates the real scope: 4 channels, volts per division, coupling, probe
-  factor, timebase, and an edge trigger.
-* Not available yet: measurements, cursors, export, record length, trigger position, and
-  vertical position.
+  factor, vertical position, timebase, horizontal position, record length, and an edge trigger.
+* Measurements, cursors, record files (save and open), and CSV export are available.
 * The gain and offset accuracy is not measured yet. At 2 V/div the trace can show an offset of
   about +0.25 V.
 
@@ -46,6 +45,12 @@ CH1, a sine wave on CH2, a triangle wave on CH3, and 0 V on CH4.
 uv run hantek6254 --simulated
 ```
 
+To open a record file at start, add its name:
+
+```
+uv run hantek6254 capture.hk6254
+```
+
 ### Buttons
 
 * **Run** — capture frames continuously.
@@ -54,12 +59,21 @@ uv run hantek6254 --simulated
 
 ### Controls
 
-* **Channels** — for each channel: on or off, volts per division, DC or AC coupling, and the
-  probe factor (×1 or ×10). Set the probe factor to the setting of the probe. At least one
-  channel stays on.
-* **Horizontal** — time per division. The screen has 10 divisions. The application selects the
-  sample rate, and shows it below the time per division. At the shortest times per division,
-  the record can be shorter than the screen.
+* **Channels** — for each channel: on or off, volts per division, DC or AC coupling, the probe
+  factor (×1, ×10, or ×100), and the vertical position in divisions. Set the probe factor to the
+  setting of the probe. At least one channel stays on. The vertical position moves the trace on
+  the screen only. The input range of the scope does not move: a signal more than about 5
+  divisions from 0 V is clipped also when you move the trace.
+* **Horizontal** — time per division, position, and depth. The screen has 10 divisions.
+  * **Position** is the time at the centre of the screen, in divisions from the trigger point.
+    The trigger point is always at the centre of the record, so a position that is not 0 makes
+    the record longer in time and the sample rate lower.
+  * **Depth** is the number of samples in each channel: 4096 to 16384 with 3 or 4 channels,
+    to 32768 with 2 channels, to 65536 with 1 channel. A larger depth gives a higher sample
+    rate for the same time per division.
+  * The application selects the sample rate, and shows it below the depth. At the shortest
+    times per division the scope cannot sample fast enough to fill the record in 10 divisions.
+    Then the record is longer than the screen.
 * **Trigger** — source channel, rising or falling edge, level in volts, and mode. **Auto** shows
   a frame also when there is no trigger event. **Normal** shows a frame only after a trigger
   event. The trigger point is at time 0, at the centre of the screen.
@@ -67,10 +81,42 @@ uv run hantek6254 --simulated
 The dashed horizontal line shows the trigger level, in the colour of the source channel. Drag
 the line to change the level.
 
+### Cursors
+
+Set **Mode** to **Time** or **Voltage** to show two cursor lines. Drag the lines.
+
+* **Time** shows t1, t2, the difference Δt, and 1/Δt.
+* **Voltage** shows V1, V2, and the difference ΔV, in volts of the channel that you select.
+
+### Measurements
+
+The table below the plot shows, for each channel that is on: peak-to-peak, maximum, minimum,
+mean, RMS, frequency, and period. The values use all samples of the record, also the samples
+that are not on the screen. Mean and RMS are not cycle values: a part of a period at the record
+ends changes them a little. The frequency comes from the rising crossings of the middle level,
+with a hysteresis of 10 % of peak-to-peak. It shows — if the record has fewer than 2 rising
+crossings. **Clipped** means that the signal goes outside the input range: the values are not
+correct. While the capture runs, the table changes 4 times per second.
+
+### Files
+
+The **File** menu has these commands. Save and Export use the last frame (or the open record).
+
+* **Open record** (Ctrl+O) — open a record file (`.hk6254`). The capture stops, and the
+  application shows the record and its settings: the status bar shows **Replay**. You can change
+  the volts per division and the positions, and use the cursors. Push **Run** or **Single** to go
+  back to the scope, with the settings of the record.
+* **Save record** (Ctrl+S) — save the raw samples and the settings as a record file. The file
+  format is the same as the format of the hantek6254bd-mac application. Each application can
+  open the record files of the other.
+* **Export CSV** (Ctrl+E) — save a CSV file with one line for each sample: `time_s`, the volts
+  of each channel (`CH1_V` ...), and the raw ADC codes (`CH1_code` ...). Time 0 is the trigger
+  point.
+
 ### Display
 
 The vertical axis shows divisions. One division is the volts per division of the channel, which
-the legend shows. The horizontal axis shows the time from the trigger point.
+the legend shows. The legend also shows a vertical position that is not 0. The horizontal axis shows the time from the trigger point.
 
 The status bar shows the state, the sample rate, the trigger status of the last frame, the frame
 count, and the frame rate.

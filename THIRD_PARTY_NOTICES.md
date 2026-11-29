@@ -10,7 +10,8 @@ license. The license texts are copied from the upstream repositories without cha
 * License: MIT
 * Adapted in: `src/hantek6254/usb/transport.py` (from `usb_transport.py`),
   `src/hantek6254/device/timing.py`, `src/hantek6254/device/scope.py`, and
-  `src/hantek6254/device/calibration.py` (from `bench_driver.py`).
+  `src/hantek6254/device/calibration.py` (from `bench_driver.py`), and the record file
+  format of `src/hantek6254/analysis/records.py` (from `waveform.py`).
 
 ```
 MIT License

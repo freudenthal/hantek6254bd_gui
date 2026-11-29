@@ -7,13 +7,13 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from hantek6254.acquisition import SimulatedScope  # noqa: E402
 from hantek6254.device import CaptureError  # noqa: E402
 from hantek6254.device.timing import RANGES  # noqa: E402
-from hantek6254.gui.controls import TIMEBASES  # noqa: E402
-from hantek6254.gui.window import MainWindow  # noqa: E402
+from hantek6254.gui.controls import TIMEBASES, timebase_rate  # noqa: E402
+from hantek6254.gui.window import COLUMNS, MainWindow  # noqa: E402
 from hantek6254.usb import DeviceNotFound, TransportError  # noqa: E402
 
 
@@ -45,6 +45,8 @@ def make_window(qapp):
     yield make
     for window in windows:
         window.close()
+        window.deleteLater()
+    QApplication.processEvents()
 
 
 def buttons(window):
@@ -69,7 +71,7 @@ def test_single_gives_one_frame_and_stops(make_window):
         QApplication.processEvents()
         time.sleep(0.005)
     assert window.frame_count == 1 and buttons(window) == (True, False, True)
-    x, y = window.curves[0].getData()
+    x, y = window.curves[0].getOriginalDataset()
     assert len(x) == 4096 and y.min() == pytest.approx(0.0, abs=0.05) \
         and y.max() == pytest.approx(2.0, abs=0.05)   # CH1 0 to 2 V square at 1 V/div
 
@@ -249,7 +251,7 @@ def test_volts_per_div_change_rescales_trace(make_window):
     assert wait_until(lambda: window.worker.settings.ranges[0] == 0.5)
     window.single_button.click()
     assert wait_until(lambda: window.frame_count == 1)
-    y = window.curves[0].getData()[1]
+    y = window.curves[0].getOriginalDataset()[1]
     assert y.max() == pytest.approx(4.0, abs=0.1)   # 2 V at 0.5 V/div
     assert "500 mV/div" in window.legend.getLabel(window.curves[0]).text
 
@@ -261,7 +263,7 @@ def test_probe_x10_changes_volts_not_divisions(make_window):
     assert wait_until(lambda: window.worker.probes[0] == 10.0)
     window.single_button.click()
     assert wait_until(lambda: window.frame_count == 1)
-    assert window.curves[0].getData()[1].max() == pytest.approx(2.0, abs=0.05)
+    assert window.curves[0].getOriginalDataset()[1].max() == pytest.approx(2.0, abs=0.05)
     assert "10 V/div" in window.legend.getLabel(window.curves[0]).text
     assert window.trigger.level == pytest.approx(153)   # same place on the screen
 
@@ -343,3 +345,159 @@ def test_close_ends_worker_thread_and_closes_device(make_window):
     window.close()
     assert window.thread.isFinished()
     assert not devices[0].is_open
+
+
+# Stage 090: measurements, cursors, positions, depth, files, replay.
+
+def single(window, count=1):
+    window.single_button.click()
+    assert wait_until(lambda: window.frame_count == count and window.state == "Stopped")
+
+
+def cell(window, ch, column):
+    return window.table.item(ch, COLUMNS.index(column)).text()
+
+
+def test_measurement_table(make_window):
+    window = make_window()
+    assert not window.save_action.isEnabled()
+    single(window)
+    assert window.save_action.isEnabled() and window.export_action.isEnabled()
+    assert cell(window, 0, "Freq") == "1 kHz" and cell(window, 0, "Period") == "1 ms"
+    assert cell(window, 0, "Vpp") in ("2 V", "2.04 V", "2.08 V") and cell(window, 0, "Min") in ("0 V", "-40 mV")
+    assert cell(window, 1, "Freq") == "2.5 kHz"
+    assert cell(window, 3, "Freq") == "—" and cell(window, 3, "") == ""
+    window.controls.channel_boxes[2].setChecked(False)
+    assert window.table.isRowHidden(2) and not window.table.isRowHidden(0)
+
+
+def test_measurement_shows_clipped(make_window):
+    window = make_window()
+    window.controls.range_boxes[0].setCurrentIndex(RANGES.index(0.2))   # 2 V is 10 div
+    assert wait_until(lambda: window.worker.settings.ranges[0] == 0.2)
+    single(window)
+    assert cell(window, 0, "") == "Clipped"
+
+
+def test_time_and_voltage_cursors(make_window):
+    window = make_window()
+    cursors = window.cursors
+    assert not cursors.time_lines[0].isVisible() and not cursors.readout.isVisible()
+    cursors.mode_box.setCurrentText("Time")
+    assert cursors.time_lines[0].isVisible()
+    assert cursors.time_values() == pytest.approx((-1e-3, 1e-3))   # ±2 div at 0.5 ms/div
+    cursors.time_lines[1].setValue(0.0)
+    assert "Δt = 1 ms" in cursors.readout.text() and "1/Δt = 1 kHz" in cursors.readout.text()
+    cursors.mode_box.setCurrentText("Voltage")
+    assert cursors.volt_lines[0].isVisible() and not cursors.time_lines[0].isVisible()
+    cursors.channel_box.setCurrentIndex(1)
+    window.controls.range_boxes[1].setCurrentIndex(RANGES.index(0.5))
+    window.controls.offset_boxes[1].setValue(1.0)
+    assert cursors.volt_values() == pytest.approx((0.5, -1.5))   # (2 - 1) and (-2 - 1) div
+    assert "ΔV = 2 V" in cursors.readout.text()
+
+
+def test_vertical_position_moves_trace_and_level_line(make_window):
+    window = make_window()
+    single(window)
+    window.controls.offset_boxes[0].setValue(-2.0)
+    y = window.curves[0].getOriginalDataset()[1]
+    assert y.min() == pytest.approx(-2.0, abs=0.05) and y.max() == pytest.approx(0.0, abs=0.05)
+    assert window.level_line.value() == pytest.approx(-1.0)
+    assert "-2.0 div" in window.legend.getLabel(window.curves[0]).text
+    window.level_line.setValue(-1.5)
+    window.level_line.sigPositionChangeFinished.emit(window.level_line)
+    assert window.controls.level_volts == pytest.approx(0.5)
+
+
+def test_stopped_trace_follows_volts_per_div(make_window):
+    window = make_window()
+    single(window)
+    window.controls.range_boxes[0].setCurrentIndex(RANGES.index(0.5))
+    y = window.curves[0].getOriginalDataset()[1]
+    assert y.max() == pytest.approx(4.0, abs=0.1)
+
+
+def test_horizontal_position_and_depth(make_window):
+    window = make_window()
+    window.controls.depth_box.setCurrentIndex(2)
+    window.controls.position_box.setValue(4.0)
+    assert window.plot.getViewBox().viewRange()[0] == pytest.approx([-0.5e-3, 4.5e-3])
+    assert wait_until(lambda: window.worker.settings.depth == 16384)
+    assert window.settings.rate == timebase_rate(0.5e-3, 4, 16384, 4.0)
+    single(window)
+    x = window.curves[0].getOriginalDataset()[0]
+    assert len(x) == 16384 and x[-1] >= 4.5e-3   # the record covers the screen
+
+
+def test_save_export_and_replay(make_window, tmp_path, monkeypatch):
+    window = make_window()
+    single(window)
+    saved = window.capture.record
+    path = tmp_path / "one"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
+    window.save_action.trigger()
+    assert (tmp_path / "one.hk6254").exists() and "Saved one.hk6254" in window.message_label.text()
+    window.export_action.trigger()
+    assert (tmp_path / "one.csv").read_text().startswith("time_s,CH1_V,CH2_V,CH3_V,CH4_V,CH1_code")
+
+    window.controls.range_boxes[0].setCurrentIndex(RANGES.index(2.0))
+    window.controls.timebase_box.setCurrentIndex(TIMEBASES.index(1e-3))
+    window.run_button.click()
+    assert wait_until(lambda: window.frame_count >= 3)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (str(tmp_path / "one.hk6254"), ""))
+    window.open_action.trigger()
+    assert window.state_label.text() == "Replay: one.hk6254"
+    assert wait_until(lambda: window.state == "Stopped")
+    assert window.state_label.text() == "Replay: one.hk6254"
+    assert window.capture.record.raw == saved.raw
+    assert window.settings.ranges[0] == 1.0 and window.controls.timebase == 0.5e-3
+    y = window.curves[0].getOriginalDataset()[1]
+    assert y.max() == pytest.approx(2.0, abs=0.05)
+    assert window.rate_label.text() == "817 kSa/s" and cell(window, 0, "Freq") != ""
+    count = window.frame_count
+    wait_until(lambda: False, 0.1)
+    assert window.frame_count == count   # no live frame during replay
+    window.run_button.click()
+    assert wait_until(lambda: window.frame_count > count)
+    assert window.state_label.text() == "Running"
+
+
+def test_open_bad_record_shows_error(make_window, tmp_path, monkeypatch):
+    window = make_window()
+    (tmp_path / "bad.hk6254").write_text("{}")
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a[2]))
+    assert not window.open_record(tmp_path / "bad.hk6254")
+    assert warnings and "bad.hk6254" in warnings[0]
+    assert window.message_label.text().startswith("Error: bad.hk6254")
+    assert window.state_label.text() == "Stopped"
+
+
+def test_app_opens_record_argument(qapp, monkeypatch):
+    from hantek6254.gui import app
+
+    class FakeWindow:
+        def __init__(self, **kwargs):
+            self.kwargs, self.opened = kwargs, []
+            windows.append(self)
+
+        def resize(self, *size):
+            pass
+
+        def setAttribute(self, *args):
+            pass
+
+        def show(self):
+            pass
+
+        def open_record(self, path):
+            self.opened.append(path)
+
+    windows = []
+    monkeypatch.setattr(app, "MainWindow", FakeWindow)
+    monkeypatch.setattr(QApplication, "exec", lambda self: 0)
+    assert app.main(["--simulated", "r.hk6254"]) == 0
+    assert windows[0].opened == ["r.hk6254"]
+    assert app.main(["--simulated"]) == 0 and windows[1].opened == []

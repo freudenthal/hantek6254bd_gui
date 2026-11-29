@@ -43,6 +43,11 @@ RELAY_ON = 0x02
 RELAY_DC = 0x04
 RELAY_KEEP_MASK = 0x86
 
+FULL_MEMORY_OVERRUN = 8
+"""Bytes that the scope writes after the reported end address. Measured in stage 090 (1 and 4
+lanes, 3.2 to 125 MSa/s): with a full-memory record these bytes overwrite the oldest bytes, so
+the record starts 8 bytes after the end address. hantek6254bd-mac does not do this."""
+
 # ASSUMPTION: trigger pipeline delay measured by hantek6254bd-mac on its unit.
 TRIGGER_DELAY_S = 142e-9
 
@@ -116,7 +121,9 @@ def gain_register(ranges, order, adc_inputs: int) -> tuple[int, int]:
 
 
 def start_address(trigger_addr: int, end_addr: int, length: int, triggered: bool) -> int:
-    if length == MEMORY or not triggered:
+    if length == MEMORY:
+        return (end_addr + FULL_MEMORY_OVERRUN) & 0xFFFF
+    if not triggered:
         return (end_addr - length) & 0xFFFF
     return (trigger_addr - length // 2) & 0xFFFF
 

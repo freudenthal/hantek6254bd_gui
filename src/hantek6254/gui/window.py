@@ -1,24 +1,34 @@
-"""Main window: a plot of 4 channels, Run, Stop, and Single, and the control panel."""
+"""Main window: a plot of 4 channels, Run, Stop, and Single, the control panel, measurements,
+cursors, and the File menu (record save, replay, and CSV export)."""
 
 from __future__ import annotations
 
 import collections
+import datetime
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import pyqtgraph as pg
 from PyQt6.QtCore import QMetaObject, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QKeySequence
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..acquisition.decode import CODES_PER_DIV, Waveform
 from ..acquisition.interface import ScopeDevice
 from ..acquisition.simulated import SimulatedScope
+from ..analysis.measure import measure
+from ..analysis.records import EXTENSION, Record, RecordError
 from ..device.scope import Settings, Trigger
 from .controls import (
     CHANNEL_COLORS, DEFAULT_TIMEBASE, DEPTH, DIVISIONS_X, DIVISIONS_Y, ControlPanel,
-    format_rate, format_seconds, format_volts, timebase_rate, trigger_code,
+    format_rate, format_seconds, format_si, format_volts, timebase_rate, trigger_code,
 )
+from .cursors import Cursors
 from .worker import RUNNING, SINGLE, STOPPED, AcquisitionWorker
 
 __all__ = ["MainWindow", "DEFAULT_SETTINGS", "DEFAULT_TRIGGER", "DEFAULT_LEVEL",
@@ -35,6 +45,18 @@ DEFAULT_TRIGGER = Trigger(source=0, falling=False, level=trigger_code(DEFAULT_LE
 
 SHUTDOWN_WAIT_MS = 3000
 NO_DEVICE = "No device"
+MEASURE_INTERVAL_S = 0.25
+"""While Running, the measurement table changes at most this often."""
+COLUMNS = ("Vpp", "Max", "Min", "Mean", "RMS", "Freq", "Period", "")
+RECORD_FILTER = f"Hantek 6254 records (*{EXTENSION});;All files (*)"
+CSV_FILTER = "CSV files (*.csv);;All files (*)"
+
+
+@dataclass(frozen=True)
+class Capture:
+    """The last capture: a live frame with the trigger settings at its arrival, or a record."""
+    wave: Waveform
+    record: Record
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +76,10 @@ class MainWindow(QMainWindow):
         self.frame_count = 0
         self.device_ready = False
         self.state = STOPPED
+        self.capture: Capture | None = None
+        self.replay_name: str | None = None
+        self.folder = Path.home()
+        self._measured_at = -1.0
         self._frame_times: collections.deque[float] = collections.deque(maxlen=60)
         self.setWindowTitle(f"Hantek 6254BD — {device_name}")
         self._build_ui()
@@ -75,6 +101,7 @@ class MainWindow(QMainWindow):
         self.worker.state_changed.connect(self._on_state)
         self.worker.failed.connect(self._on_failed)
         self.controls.changed.connect(self._on_controls)
+        self.controls.view_changed.connect(self._show_settings)
         self.thread.start()
 
     # User interface
@@ -95,6 +122,8 @@ class MainWindow(QMainWindow):
         for ch in range(4):
             curve = self.plot.plot([], [], pen=pg.mkPen(CHANNEL_COLORS[ch], width=1.5),
                                    name=f"CH{ch + 1}")
+            curve.setDownsampling(auto=True, method="peak")
+            curve.setClipToView(True)
             self.curves.append(curve)
         self.level_line = pg.InfiniteLine(angle=0, movable=True)
         self.level_line.setZValue(10)
@@ -102,6 +131,7 @@ class MainWindow(QMainWindow):
         self.plot.addItem(self.level_line)
         self.plot.addItem(pg.InfiniteLine(pos=0, angle=90, movable=False,
                                           pen=pg.mkPen("#888888", style=Qt.PenStyle.DashLine)))
+        self.cursors = Cursors(self.plot)
 
         self.run_button = QPushButton("Run")
         self.stop_button = QPushButton("Stop")
@@ -115,16 +145,57 @@ class MainWindow(QMainWindow):
             buttons.addWidget(button)
         buttons.addStretch(1)
 
+        self.table = QTableWidget(4, len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.setVerticalHeaderLabels([f"CH{ch + 1}" for ch in range(4)])
+        for ch in range(4):
+            self.table.verticalHeaderItem(ch).setForeground(QColor(CHANNEL_COLORS[ch]))
+            for column in range(len(COLUMNS)):
+                item = QTableWidgetItem("")
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(ch, column, item)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.setFixedHeight(4 * 22 + self.table.horizontalHeader().sizeHint().height() + 4)
+
         left = QVBoxLayout()
         left.addLayout(buttons)
         left.addWidget(self.plot, 1)
+        left.addWidget(self.table)
+        side = QVBoxLayout()
+        side.addWidget(self.controls)
+        side.addWidget(self.cursors)
+        side.addStretch(1)
+        side_widget = QWidget()
+        side_widget.setLayout(side)
+        side_widget.setFixedWidth(380)
         layout = QHBoxLayout()
         layout.addLayout(left, 1)
-        self.controls.setFixedWidth(300)
-        layout.addWidget(self.controls)
+        layout.addWidget(side_widget)
         central = QWidget()
         central.setLayout(layout)
         self.setCentralWidget(central)
+
+        menu = self.menuBar().addMenu("&File")
+        self.open_action = QAction("&Open record…", self)
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.open_action.triggered.connect(self.ask_open_record)
+        self.save_action = QAction("&Save record…", self)
+        self.save_action.setShortcut(QKeySequence.StandardKey.Save)
+        self.save_action.triggered.connect(self.ask_save_record)
+        self.export_action = QAction("&Export CSV…", self)
+        self.export_action.setShortcut(QKeySequence("Ctrl+E"))
+        self.export_action.triggered.connect(self.ask_export_csv)
+        quit_action = QAction("&Quit", self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        for action in (self.open_action, self.save_action, self.export_action):
+            menu.addAction(action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
 
         self.state_label = QLabel("Opening device")
         self.rate_label = QLabel("")
@@ -142,51 +213,185 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _show_settings(self) -> None:
-        """Show the control values on the plot: legend, visible curves, axes, level line."""
+        """Show the control values on the plot: legend, visible curves, axes, level line,
+        cursors, and the last capture."""
         timebase = self.controls.timebase
-        self.plot.setXRange(-DIVISIONS_X / 2 * timebase, DIVISIONS_X / 2 * timebase, padding=0)
+        center = self.controls.center_time()
         half = DIVISIONS_X // 2
+        self.plot.setXRange(center - half * timebase, center + half * timebase, padding=0)
         self.plot.getAxis("bottom").setTicks(
-            [[(d * timebase, format_seconds(d * timebase)) for d in range(-half, half + 1)]])
+            [[(center + d * timebase, format_seconds(center + d * timebase))
+              for d in range(-half, half + 1)]])
         self.plot.setLabel("bottom", f"Time ({format_seconds(timebase)}/div)")
+        offsets = self.controls.offsets
         for ch, curve in enumerate(self.curves):
             on = ch in self.settings.channels
             curve.setVisible(on)
             label = self.legend.getLabel(curve)
             if label is not None:
-                label.setText(f"CH{ch + 1}  {format_volts(self.controls.scale(ch))}/div"
-                              if on else "")
+                text = f"CH{ch + 1}  {format_volts(self.controls.scale(ch))}/div"
+                if offsets[ch]:
+                    text += f"  {offsets[ch]:+.1f} div"
+                label.setText(text if on else "")
         source = self.trigger.source
+        offset = offsets[source]
         self.level_line.setPen(pg.mkPen(CHANNEL_COLORS[source], width=1.5,
                                         style=Qt.PenStyle.DashLine))
-        self.level_line.setBounds((-DIVISIONS_Y, DIVISIONS_Y))
+        self.level_line.setBounds((max(-DIVISIONS_Y, offset - DIVISIONS_Y),
+                                   min(DIVISIONS_Y, offset + DIVISIONS_Y)))
         self.level_line.blockSignals(True)
-        self.level_line.setValue(self.controls.level_volts / self.controls.scale(source))
+        self.level_line.setValue(self.controls.level_volts / self.controls.scale(source) + offset)
         self.level_line.blockSignals(False)
+        self.cursors.set_view(timebase, center, [self.controls.scale(ch) for ch in range(4)],
+                              offsets)
+        self._draw()
+
+    def _draw(self) -> None:
+        """Draw the last capture with the V/div and the vertical positions of now."""
+        if self.capture is None:
+            return
+        wave = self.capture.wave
+        for ch, curve in enumerate(self.curves):
+            if ch in wave.channels and ch in self.settings.channels:
+                volts = wave.volts[wave.channels.index(ch)]
+                curve.setData(wave.time, volts / self.controls.scale(ch)
+                              + self.controls.offsets[ch])
+            else:
+                curve.setData([], [])
+
+    def _update_measurements(self) -> None:
+        self._measured_at = time.perf_counter()
+        wave = self.capture.wave if self.capture else None
+        for ch in range(4):
+            shown = ch in self.settings.channels
+            self.table.setRowHidden(ch, not shown)
+            values = [""] * len(COLUMNS)
+            if wave is not None and shown and ch in wave.channels:
+                i = wave.channels.index(ch)
+                resolution = 2 * self.capture.record.scales[ch] \
+                    * self.capture.record.probes[ch] / CODES_PER_DIV
+                m = measure(wave.volts[i], wave.rate, resolution, wave.clipped[i])
+                values = [format_si(m.peak_to_peak, "V"), format_si(m.maximum, "V"),
+                          format_si(m.minimum, "V"), format_si(m.mean, "V"),
+                          format_si(m.rms, "V"), format_si(m.frequency, "Hz"),
+                          format_si(m.period, "s"), "Clipped" if m.clipped else ""]
+            for column, text in enumerate(values):
+                self.table.item(ch, column).setText(text)
 
     def _update_buttons(self) -> None:
         stopped = self.state == STOPPED
         self.run_button.setEnabled(self.device_ready and stopped)
         self.single_button.setEnabled(self.device_ready and stopped)
         self.stop_button.setEnabled(self.device_ready and not stopped)
+        self.save_action.setEnabled(self.capture is not None)
+        self.export_action.setEnabled(self.capture is not None)
 
     # Controls. They run in the GUI thread.
 
     def _on_controls(self, settings: Settings, trigger: Trigger, probes) -> None:
         self.settings, self.trigger, self.probes = settings, trigger, tuple(probes)
         self._show_settings()
+        if self.state != RUNNING and self.capture is not None:
+            self._update_measurements()
         self.request_configure.emit(settings, trigger, self.probes)
 
     def _on_level_dragged(self, line) -> None:
-        self.controls.set_level(line.value() * self.controls.scale(self.trigger.source))
+        source = self.trigger.source
+        self.controls.set_level((line.value() - self.controls.offsets[source])
+                                * self.controls.scale(source))
+
+    # Files
+
+    def _default_name(self, suffix: str) -> str:
+        if self.replay_name and suffix == EXTENSION:
+            return str(self.folder / self.replay_name)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        return str(self.folder / f"hantek6254-{stamp}{suffix}")
+
+    def _warn(self, title: str, message: str) -> None:
+        self.message_label.setText(f"Error: {message}")
+        QMessageBox.warning(self, title, message)
+
+    def ask_open_record(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(self, "Open record", str(self.folder),
+                                              RECORD_FILTER)
+        if name:
+            self.open_record(name)
+
+    def ask_save_record(self) -> None:
+        if self.capture is None:
+            return
+        name, _ = QFileDialog.getSaveFileName(self, "Save record",
+                                              self._default_name(EXTENSION), RECORD_FILTER)
+        if name:
+            self.save_record(name)
+
+    def ask_export_csv(self) -> None:
+        if self.capture is None:
+            return
+        name, _ = QFileDialog.getSaveFileName(self, "Export CSV", self._default_name(".csv"),
+                                              CSV_FILTER)
+        if name:
+            self.export_csv(name)
+
+    def open_record(self, filename) -> bool:
+        """Stop the acquisition and show a record. Run or Single goes back to live frames."""
+        path = Path(filename)
+        try:
+            record = Record.load(path)
+        except RecordError as exc:
+            self._warn("Open record", str(exc))
+            return False
+        self.folder = path.parent
+        self.replay_name = path.name
+        self.request_stop.emit()
+        self.capture = Capture(record.waveform(), record)
+        self.controls.set_values(record.settings, record.time_div, record.source,
+                                 record.slope == "Falling", record.level, record.probes)
+        self._show_settings()
+        self._update_measurements()
+        self.state_label.setText(f"Replay: {path.name}")
+        self.rate_label.setText(format_rate(record.rate))
+        self.trigger_label.setText("Triggered" if record.trigger_index is not None
+                                   else "Not triggered")
+        self.message_label.setText(f"Opened {path.name}.")
+        self._update_buttons()
+        return True
+
+    def save_record(self, filename) -> bool:
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(EXTENSION)
+        try:
+            self.capture.record.save(path)
+        except (OSError, ValueError) as exc:
+            self._warn("Save record", f"Cannot save {path.name}: {exc}")
+            return False
+        self.folder = path.parent
+        self.message_label.setText(f"Saved {path.name}.")
+        return True
+
+    def export_csv(self, filename) -> bool:
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(".csv")
+        try:
+            self.capture.record.write_csv(path)
+        except OSError as exc:
+            self._warn("Export CSV", f"Cannot write {path.name}: {exc.strerror or exc}")
+            return False
+        self.folder = path.parent
+        self.message_label.setText(f"Exported {path.name}.")
+        return True
 
     # Worker signals. They run in the GUI thread.
 
     def _on_opened(self, rate: float) -> None:
         self.device_ready = True
-        self.rate_label.setText(format_rate(rate))
-        self.state_label.setText(STOPPED)
-        self.message_label.setText("")
+        if not self.replay_name:
+            self.rate_label.setText(format_rate(rate))
+            self.state_label.setText(STOPPED)
+            self.message_label.setText("")
         self._update_buttons()
 
     def _on_closed(self, message: str) -> None:
@@ -198,35 +403,47 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _on_configured(self, rate: float) -> None:
-        self.rate_label.setText(format_rate(rate))
+        if not self.replay_name:
+            self.rate_label.setText(format_rate(rate))
 
     def _on_state(self, state: str) -> None:
         self.state = state
-        if self.device_ready:
-            self.state_label.setText(state)
         if state in (RUNNING, SINGLE):
+            self.replay_name = None
             self.message_label.setText("")
             self._frame_times.clear()
             self.fps_label.setText("")
+        if self.device_ready and not self.replay_name:
+            self.state_label.setText(state)
+        if state == STOPPED and self.capture is not None:
+            self._update_measurements()
         self._update_buttons()
 
     def _on_failed(self, message: str) -> None:
         self.message_label.setText(f"Error: {message}")
         self._update_buttons()
 
-    def _on_frame(self, wave, scales) -> None:
-        for ch, volts in zip(wave.channels, wave.volts):
-            if ch in self.settings.channels:
-                self.curves[ch].setData(wave.time, volts / scales[ch])
+    def _on_frame(self, frame, wave, probes) -> None:
+        if self.replay_name:
+            return   # a frame from before the replay started
+        record = Record.from_frame(frame, probes, self.trigger, self.controls.level_volts,
+                                   self.controls.timebase)
+        first = self.capture is None
+        self.capture = Capture(wave, record)
+        self._draw()
+        now = time.perf_counter()
+        if self.state != RUNNING or now - self._measured_at >= MEASURE_INTERVAL_S:
+            self._update_measurements()
         self.trigger_label.setText("Triggered" if wave.triggered else "Not triggered")
         self.frame_count += 1
         self.frames_label.setText(f"Frames: {self.frame_count}")
-        now = time.perf_counter()
         self._frame_times.append(now)
         if len(self._frame_times) > 1:
             span = self._frame_times[-1] - self._frame_times[0]
             if span > 0:
                 self.fps_label.setText(f"{(len(self._frame_times) - 1) / span:.1f} frames/s")
+        if first:
+            self._update_buttons()
 
     # Shut-down
 

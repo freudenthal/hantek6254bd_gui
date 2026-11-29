@@ -42,8 +42,8 @@ class AcquisitionWorker(QObject):
     """The device did not open, or it was lost. The worker tries again every retry_ms."""
     configured = pyqtSignal(float)
     """New settings are applied. The value is the actual sample rate."""
-    frame_ready = pyqtSignal(object, object)
-    """A decoded Waveform, and the volts per division at the probe tip of each channel (4)."""
+    frame_ready = pyqtSignal(object, object, object)
+    """The raw Frame, the decoded Waveform, and the probe factors (4) of the decode."""
     state_changed = pyqtSignal(str)
     failed = pyqtSignal(str)
 
@@ -200,17 +200,16 @@ class AcquisitionWorker(QObject):
                         raise CaptureError(f"No frame in {limit:.1f} s.")
                     return
                 self._armed = False
-                scales = tuple(r * p for r, p in zip(frame.settings.ranges, self.probes))
-                self._pending = (decode(frame, self.probes), scales)
+                self._pending = (frame, decode(frame, self.probes), self.probes)
                 if self.mode != SINGLE:
                     self._arm()  # the next capture runs while this frame waits and draws
             now = self._clock()
             if now - self._last_frame < self._min_interval:
                 return
-            wave, scales = self._pending
+            frame, wave, probes = self._pending
             self._pending = None
             self._last_frame = now
-            self.frame_ready.emit(wave, scales)
+            self.frame_ready.emit(frame, wave, probes)
             if self.mode == SINGLE:
                 self.stop()
         except Exception as exc:  # noqa: BLE001

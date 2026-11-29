@@ -290,7 +290,7 @@ def test_poll_normal_without_edge_raises():
 
 
 def test_poll_trigger_index_outside_record_raises():
-    # Full memory: the start is the end address. A trigger address just before the end puts
+    # Full memory: the start is 8 bytes after the end address. A trigger address just before the end puts
     # the index past the record.
     scope, dev, _ = armed(channels=(0,), depth=65536)
     dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x2FFF, 0x3000, 0), bytes(65536)])
@@ -334,7 +334,8 @@ def test_capture_timeout_raises():
 
 def test_formulas():
     assert start_address(0x1000, 0x5000, 0x4000, True) == 0xF000
-    assert start_address(0x1000, 0x5000, 0x10000, True) == 0x5000
+    assert start_address(0x1000, 0x5000, 0x10000, True) == 0x5008   # 8-byte overrun
+    assert start_address(0x1000, 0xFFFC, 0x10000, False) == 0x0004
     assert start_address(0x1000, 0x5000, 0x4000, False) == 0x1000
     # 4 lanes, 250 MSa/s: group 2, delay round(142e-9 * 250e6) = 36 samples.
     assert trigger_index(0x9000, 0x7000, 6, 4, 250e6) == 2048 + 2 + 1 - 36

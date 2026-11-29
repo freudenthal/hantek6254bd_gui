@@ -1,12 +1,23 @@
-"""Timebase and trigger level functions of the control panel."""
+"""Timebase and trigger level functions, and the control panel."""
 
-import pytest
+import os
 
-from hantek6254.device import Scope, Settings
-from hantek6254.device.timing import CLOCK, max_rate
-from hantek6254.gui.controls import (
-    DEPTH, TIMEBASES, format_rate, format_seconds, format_volts, timebase_rate, trigger_code,
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from hantek6254.device import Scope, Settings  # noqa: E402
+from hantek6254.device.timing import CLOCK, max_rate  # noqa: E402
+from hantek6254.gui.controls import (  # noqa: E402
+    DEPTH, TIMEBASES, ControlPanel, format_rate, format_seconds, format_si, format_volts,
+    timebase_rate, trigger_code,
 )
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
 
 
 def test_timebases_are_1_2_5_from_5_ns_to_100_ms():
@@ -49,3 +60,63 @@ def test_format():
     assert format_seconds(0.5e-3) == "500 µs" and format_seconds(0.1) == "100 ms"
     assert format_seconds(-2.5e-3) == "-2.5 ms" and format_seconds(0) == "0 s"
     assert format_rate(CLOCK / 153) == "817 kSa/s" and format_rate(1e9) == "1 GSa/s"
+
+
+def test_timebase_rate_with_depth_and_position():
+    assert timebase_rate(0.5e-3, 4, 16384) == pytest.approx(CLOCK / 39)   # 3.2768 MSa/s
+    # Position 5 div: the record must cover 20 divisions, so the rate is about half.
+    assert timebase_rate(0.5e-3, 4, 4096, 5.0) == pytest.approx(CLOCK / 306)
+    assert timebase_rate(0.5e-3, 4, 4096, -5.0) == timebase_rate(0.5e-3, 4, 4096, 5.0)
+    assert timebase_rate(10e-9, 4, 16384, 50.0) == 250e6
+
+
+def test_format_si():
+    assert format_si(1234.5, "Hz") == "1.234 kHz" and format_si(-0.0125, "V") == "-12.5 mV"
+    assert format_si(0, "V") == "0 V" and format_si(None, "Hz") == "—"
+    assert format_si(2.5e-6, "s") == "2.5 µs" and format_si(1e-13, "s") == "0.1 ps"
+
+
+def test_depth_and_position_in_panel(qapp):
+    panel = ControlPanel(Settings(channels=(0, 1, 2, 3)))
+    assert [panel.depth_box.itemText(i) for i in range(panel.depth_box.count())] == \
+        ["4096 points", "8192 points", "16384 points"]
+    seen = []
+    panel.changed.connect(lambda s, t, p: seen.append(s))
+    panel.depth_box.setCurrentIndex(2)
+    assert seen[-1].depth == 16384 and seen[-1].rate == pytest.approx(CLOCK / 39)
+    panel.channel_boxes[3].setChecked(False)    # 3 channels still use 4 lanes
+    assert seen[-1].depth == 16384
+    panel.channel_boxes[2].setChecked(False)    # 2 lanes: up to 32768
+    assert panel.depth_box.count() == 4
+    panel.depth_box.setCurrentIndex(3)
+    panel.channel_boxes[2].setChecked(True)     # 4 lanes again: 32768 does not fit
+    assert seen[-1].depth == 16384 and panel.depth_box.currentText() == "16384 points"
+    panel.position_box.setValue(2.5)
+    assert panel.position == 2.5 and panel.center_time() == pytest.approx(1.25e-3)
+    assert seen[-1].rate == timebase_rate(0.5e-3, 4, 16384, 2.5)
+
+
+def test_vertical_position_is_view_only(qapp):
+    panel = ControlPanel(Settings())
+    changes, views = [], []
+    panel.changed.connect(lambda *a: changes.append(a))
+    panel.view_changed.connect(lambda: views.append(1))
+    panel.offset_boxes[1].setValue(-1.5)
+    assert panel.offsets == [0.0, -1.5, 0.0, 0.0] and views and not changes
+
+
+def test_set_values_shows_record_settings(qapp):
+    panel = ControlPanel(Settings())
+    seen = []
+    panel.changed.connect(lambda s, t, p: seen.append((s, t, p)))
+    panel.position_box.setValue(3.0)
+    panel.set_values(Settings(ranges=(0.1, 0.2, 0.5, 0.5), coupling=("DC", "AC", "DC", "DC"),
+                              depth=8192, channels=(0, 1)), 0.0002, 1, True, 0.11,
+                     (1, 100, 1, 1))
+    settings, trigger, probes = seen[-1]
+    assert len(seen) == 2 and settings.channels == (0, 1) and settings.depth == 8192
+    assert panel.timebase == pytest.approx(0.2e-3) and panel.position == 0.0
+    assert trigger.source == 1 and trigger.falling and probes == (1.0, 100.0, 1.0, 1.0)
+    assert panel.probe_boxes[1].currentText() == "×100"
+    assert panel.level_volts == pytest.approx(0.11)
+    assert trigger.level == pytest.approx(trigger_code(0.11, 0.2, 100))
