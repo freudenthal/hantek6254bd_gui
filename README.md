@@ -9,12 +9,12 @@ Hantek DLLs. Thus it operates with Memory Integrity (HVCI) on.
 
 This version is not complete.
 
-* The application window operates with a **simulated device** only. The simulated device gives
-  a 2 V square wave on CH1, a sine wave on CH2, a triangle wave on CH3, and 0 V on CH4.
-* The settings are fixed: 1 V/div on all channels, 1 MSa/s, 4096 points, a rising-edge trigger on
-  CH1 at 1 V, auto mode.
-* The Python package can operate the real scope (`hantek6254.device.Scope`). The window will use
-  the real scope in a later version.
+* The application operates the real scope: 4 channels, volts per division, coupling, probe
+  factor, timebase, and an edge trigger.
+* Not available yet: measurements, cursors, export, record length, trigger position, and
+  vertical position.
+* The gain and offset accuracy is not measured yet. At 2 V/div the trace can show an offset of
+  about +0.25 V.
 
 ## Requirements
 
@@ -33,21 +33,56 @@ uv sync
 
 ## Run
 
+Connect the scope, then start the application:
+
 ```
 uv run hantek6254
 ```
 
-Use the buttons at the top of the window:
+To try the application without a scope, use the simulated device. It gives a 2 V square wave on
+CH1, a sine wave on CH2, a triangle wave on CH3, and 0 V on CH4.
+
+```
+uv run hantek6254 --simulated
+```
+
+### Buttons
 
 * **Run** — capture frames continuously.
 * **Stop** — stop the capture.
 * **Single** — capture one frame, then stop.
 
-The status bar shows the state, the sample rate, the frame count, and the frame rate. If an
-error occurs, the status bar shows it and the capture stops.
+### Controls
+
+* **Channels** — for each channel: on or off, volts per division, DC or AC coupling, and the
+  probe factor (×1 or ×10). Set the probe factor to the setting of the probe. At least one
+  channel stays on.
+* **Horizontal** — time per division. The screen has 10 divisions. The application selects the
+  sample rate, and shows it below the time per division. At the shortest times per division,
+  the record can be shorter than the screen.
+* **Trigger** — source channel, rising or falling edge, level in volts, and mode. **Auto** shows
+  a frame also when there is no trigger event. **Normal** shows a frame only after a trigger
+  event. The trigger point is at time 0, at the centre of the screen.
+
+The dashed horizontal line shows the trigger level, in the colour of the source channel. Drag
+the line to change the level.
+
+### Display
 
 The vertical axis shows divisions. One division is the volts per division of the channel, which
-the legend shows.
+the legend shows. The horizontal axis shows the time from the trigger point.
+
+The status bar shows the state, the sample rate, the trigger status of the last frame, the frame
+count, and the frame rate.
+
+### Connection and errors
+
+* If the scope is not connected, the status bar shows **No device**. The application tries to
+  connect again every 2 seconds. Connect the scope, and the buttons become available.
+* If you disconnect the scope during a capture, the capture stops and the status bar shows
+  **No device**. Connect the scope again. The application connects again and keeps your
+  settings. Push **Run** to start the capture again.
+* If a frame is not valid, the status bar shows the error and the capture continues.
 
 ## Install the WinUSB driver for the real scope
 

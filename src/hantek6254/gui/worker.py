@@ -2,6 +2,12 @@
 
 The GUI thread never calls the device (invariant I-04). It sends requests through queued
 signals, and it gets frames and state through the worker signals.
+
+Errors:
+* CaptureError (a bad or missing frame): `failed`, then arm again. Acquisition continues.
+* Another TransportError (the scope is disconnected or USB failed): close the device, stop,
+  emit `closed`, and try to open the device again every `retry_ms`.
+* Any other exception: `failed`, then stop.
 """
 
 from __future__ import annotations
@@ -10,59 +16,100 @@ import math
 import time
 from typing import Callable
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 
 from ..acquisition.decode import decode
 from ..acquisition.interface import ScopeDevice
-from ..device.scope import Settings, Trigger
+from ..device.scope import CaptureError, Settings, Trigger
+from ..usb.transport import TransportError
 
 STOPPED = "Stopped"
 RUNNING = "Running"
 SINGLE = "Single"
 
+AUTO_TIMEOUT_S = 2.0
+"""In Auto mode, a frame must come in this time plus 3 record times."""
+
+
+def describe(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
 
 class AcquisitionWorker(QObject):
     opened = pyqtSignal(float)
     """The device is open and the settings are applied. The value is the actual sample rate."""
-    frame_ready = pyqtSignal(object)
-    """A decoded Waveform."""
+    closed = pyqtSignal(str)
+    """The device did not open, or it was lost. The worker tries again every retry_ms."""
+    configured = pyqtSignal(float)
+    """New settings are applied. The value is the actual sample rate."""
+    frame_ready = pyqtSignal(object, object)
+    """A decoded Waveform, and the volts per division at the probe tip of each channel (4)."""
     state_changed = pyqtSignal(str)
     failed = pyqtSignal(str)
 
     def __init__(self, device_factory: Callable[[], ScopeDevice], settings: Settings,
                  trigger: Trigger, probes=(1.0, 1.0, 1.0, 1.0), poll_ms: int = 5,
-                 max_fps: float = 30.0, clock: Callable[[], float] = time.monotonic):
+                 max_fps: float = 30.0, retry_ms: int = 2000,
+                 clock: Callable[[], float] = time.perf_counter):
         super().__init__()
         self._factory = device_factory
         self.settings = settings
         self.trigger = trigger
         self.probes = tuple(probes)
         self._poll_ms = poll_ms
+        self._retry_ms = retry_ms
         self._min_interval = 1.0 / max_fps if max_fps else 0.0
         self._clock = clock
         self.device: ScopeDevice | None = None
         self._timer: QTimer | None = None
+        self._retry: QTimer | None = None
         self.mode = STOPPED
         self._armed = False
+        self._armed_at = 0.0
+        self._pending = None
         self._last_frame = -math.inf
+        self._ended = False
 
     # Slots. They run in the worker thread.
 
     @pyqtSlot()
     def open_device(self) -> None:
-        # The timer is made here, so that it belongs to the worker thread.
-        self._timer = QTimer(self)
-        self._timer.setInterval(self._poll_ms)
-        self._timer.timeout.connect(self._tick)
+        # The timers are made here, so that they belong to the worker thread.
+        if self._timer is None:
+            self._timer = QTimer(self)
+            self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._timer.setInterval(self._poll_ms)
+            self._timer.timeout.connect(self._tick)
+            self._retry = QTimer(self)
+            self._retry.setSingleShot(True)
+            self._retry.setInterval(self._retry_ms)
+            self._retry.timeout.connect(self.open_device)
+        if self._ended or self.device is not None:
+            return
+        device = None
         try:
             device = self._factory()
             device.open()
             self.device = device
             rate = device.apply(self.settings)
         except Exception as exc:  # noqa: BLE001  (every device error goes to the GUI)
-            self._fail(exc)
+            self._lose(device, exc)
             return
         self.opened.emit(rate)
+
+    @pyqtSlot(object, object, object)
+    def configure(self, settings: Settings, trigger: Trigger, probes) -> None:
+        self.settings, self.trigger, self.probes = settings, trigger, tuple(probes)
+        self._armed = False
+        self._pending = None
+        if self.device is None:
+            return
+        try:
+            rate = self.device.apply(settings)
+        except Exception as exc:  # noqa: BLE001
+            self._handle(exc)
+            return
+        self.configured.emit(rate)
 
     @pyqtSlot()
     def run(self) -> None:
@@ -77,19 +124,18 @@ class AcquisitionWorker(QObject):
         if self._timer is not None:
             self._timer.stop()
         self._armed = False
+        self._pending = None
         if self.mode != STOPPED:
             self.mode = STOPPED
             self.state_changed.emit(STOPPED)
 
     @pyqtSlot()
     def shutdown(self) -> None:
+        self._ended = True
+        if self._retry is not None:
+            self._retry.stop()
         self.stop()
-        if self.device is not None:
-            try:
-                self.device.close()
-            except Exception:  # noqa: BLE001  (the device can be gone already)
-                pass
-            self.device = None
+        self._close_device()
 
     # Internals
 
@@ -97,31 +143,75 @@ class AcquisitionWorker(QObject):
         if self.device is None or self._timer is None:
             return
         self._armed = False
+        self._pending = None
         self.mode = mode
         self.state_changed.emit(mode)
         self._timer.start()
 
-    def _fail(self, exc: Exception) -> None:
+    def _close_device(self, device: ScopeDevice | None = None) -> None:
+        device = device or self.device
+        self.device = None
+        if device is not None:
+            try:
+                device.close()
+            except Exception:  # noqa: BLE001  (the device can be gone already)
+                pass
+
+    def _lose(self, device: ScopeDevice | None, exc: Exception) -> None:
+        """The device did not open or is lost. Close it and try again later."""
         self.stop()
-        self.failed.emit(f"{type(exc).__name__}: {exc}")
+        self._close_device(device)
+        self.closed.emit(describe(exc))
+        if not self._ended and self._retry is not None:
+            self._retry.start()
+
+    def _handle(self, exc: Exception) -> None:
+        if isinstance(exc, CaptureError):
+            self._armed = False
+            self.failed.emit(describe(exc))
+        elif isinstance(exc, TransportError):
+            self._lose(None, exc)
+        else:
+            self.stop()
+            self.failed.emit(describe(exc))
+
+    def _record_time(self) -> float:
+        return self.settings.depth / self.settings.rate
+
+    def _arm(self) -> None:
+        self.device.arm(self.trigger)
+        self._armed = True
+        self._armed_at = self._clock()
 
     def _tick(self) -> None:
+        # A frame is read as soon as it is ready, and the next capture is armed at once. The
+        # frame waits in _pending until the frame interval ends. The scope reports "ready"
+        # only from the third status poll after arm (stage 080), so the poll must not wait.
         if self.mode == STOPPED or self.device is None:
             return
         try:
-            if not self._armed:
-                if self._clock() - self._last_frame < self._min_interval:
+            if self._pending is None:
+                if not self._armed:
+                    self._arm()
+                frame = self.device.poll()
+                if frame is None:
+                    limit = AUTO_TIMEOUT_S + 3 * self._record_time()
+                    if self.trigger.auto and self._clock() - self._armed_at > limit:
+                        raise CaptureError(f"No frame in {limit:.1f} s.")
                     return
-                self.device.arm(self.trigger)
-                self._armed = True
-            frame = self.device.poll()
-            if frame is None:
+                self._armed = False
+                scales = tuple(r * p for r, p in zip(frame.settings.ranges, self.probes))
+                self._pending = (decode(frame, self.probes), scales)
+                if self.mode != SINGLE:
+                    self._arm()  # the next capture runs while this frame waits and draws
+            now = self._clock()
+            if now - self._last_frame < self._min_interval:
                 return
-            self._armed = False
-            self._last_frame = self._clock()
-            self.frame_ready.emit(decode(frame, self.probes))
+            wave, scales = self._pending
+            self._pending = None
+            self._last_frame = now
+            self.frame_ready.emit(wave, scales)
+            if self.mode == SINGLE:
+                self.stop()
         except Exception as exc:  # noqa: BLE001
-            self._fail(exc)
-            return
-        if self.mode == SINGLE:
-            self.stop()
+            self._handle(exc)
