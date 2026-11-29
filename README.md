@@ -14,8 +14,8 @@ This version is not complete.
 * Measurements, cursors, record files (save and open), and CSV export are available.
 * Zero calibration and gain match commands correct the offset and gain (see Accuracy).
 * A desktop shortcut starts the application with one click.
-* The signal generator output can be set from Python (see Signal generator). The window has
-  no generator controls yet.
+* The window sets the signal generator output (see Signal generator). Python code can also
+  set it.
 
 ## Requirements
 
@@ -222,8 +222,25 @@ uses it for the same scope only. An input with no match uses the values of the o
 
 ### Signal generator
 
-The scope has a signal generator output ("Gen Out"). The window has no controls for it yet. Set
-it from Python, in the project folder (`uv run python`):
+The scope has a signal generator output ("Gen Out"). The row "Signal generator" under the
+measurement table sets it:
+
+* **Wave**: Sine, Square, Ramp, or DC.
+* **Frequency**: type a value with an SI prefix, for example `1000`, `2.5k`, `1 MHz`, or
+  `250 m` (250 mHz). Press Enter to send it. The arrows and the mouse wheel go in 1-2-5 steps
+  (1 kHz, 2 kHz, 5 kHz, ...). Off for DC.
+* **Amplitude**: peak to peak (Vpp), 0 to 7 Vpp. Off for DC.
+* **Offset**: −3.5 to 3.5 V. For DC its name is **DC level**: the output voltage. Vpp / 2 +
+  |offset| cannot be more than 3.5 V: each box limits the range of the other.
+* **Duty**: 1 to 99 %, Square and Ramp only. Square: the high part of the period. Ramp: the
+  rising part (50 % gives a triangle).
+* **Output off / Output on**: switches the output. It is green when the output is on.
+
+A change goes to the scope at once, also during Run. When the window opens or connects again,
+it sends the row settings, so an output that an earlier session left on goes off. When the
+window closes, the output goes off.
+
+You can also set it from Python, in the project folder (`uv run python`):
 
 ```python
 from hantek6254.device import GeneratorSettings, Scope
@@ -242,8 +259,8 @@ with Scope() as scope:
   a triangle).
 * `enabled=False` switches the output off.
 
-The output stays on when the application closes, also after the scope is opened again. To
-stop it, send the settings with `enabled=False`.
+From Python, the output stays on when your script closes the scope, also after the scope is
+opened again. To stop it, send the settings with `enabled=False`.
 
 Accuracy, measured on one scope with the output on CH1: frequency +0.025 %; amplitude 3–8 %
 low; offset about 3.5 % high. The cause can be the generator or the scope gain; no outside

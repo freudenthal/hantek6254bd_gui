@@ -1,5 +1,6 @@
 """Main window: a plot of 4 channels, Run, Stop, and Single, the control panel, measurements,
-cursors, and the File menu (record save, replay, and CSV export)."""
+cursors, the signal generator panel, and the File menu (record save, replay, and CSV
+export)."""
 
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ from .controls import (
     format_rate, format_si, format_volts, timebase_rate, trigger_code,
 )
 from .cursors import Cursors
+from .generator_panel import GeneratorPanel
 from .view import axis_label, view_limits, view_ticks, window_range
 from .worker import RUNNING, SINGLE, STOPPED, AcquisitionWorker
 
@@ -65,6 +67,7 @@ class MainWindow(QMainWindow):
     request_single = pyqtSignal()
     request_stop = pyqtSignal()
     request_configure = pyqtSignal(object, object, object)
+    request_generator = pyqtSignal(object)
 
     def __init__(self, device_factory: Callable[[], ScopeDevice] = SimulatedScope,
                  settings: Settings = DEFAULT_SETTINGS, trigger: Trigger = DEFAULT_TRIGGER,
@@ -89,7 +92,8 @@ class MainWindow(QMainWindow):
 
         self.thread = QThread(self)
         self.worker = AcquisitionWorker(device_factory, self.settings, self.trigger,
-                                        self.probes, retry_ms=retry_ms)
+                                        self.probes, retry_ms=retry_ms,
+                                        generator=self.generator.settings())
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.open_device)
         self.thread.finished.connect(self.worker.deleteLater)
@@ -97,6 +101,7 @@ class MainWindow(QMainWindow):
         self.request_single.connect(self.worker.single)
         self.request_stop.connect(self.worker.stop)
         self.request_configure.connect(self.worker.configure)
+        self.request_generator.connect(self.worker.set_generator)
         self.worker.opened.connect(self._on_opened)
         self.worker.closed.connect(self._on_closed)
         self.worker.configured.connect(self._on_configured)
@@ -105,6 +110,7 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self._on_failed)
         self.controls.changed.connect(self._on_controls)
         self.controls.view_changed.connect(self._show_settings)
+        self.generator.changed.connect(self.request_generator)
         self.thread.start()
 
     # User interface
@@ -139,6 +145,7 @@ class MainWindow(QMainWindow):
         self.plot.addItem(pg.InfiniteLine(pos=0, angle=90, movable=False,
                                           pen=pg.mkPen("#888888", style=Qt.PenStyle.DashLine)))
         self.cursors = Cursors(self.plot)
+        self.generator = GeneratorPanel()
 
         self.run_button = QPushButton("Run")
         self.stop_button = QPushButton("Stop")
@@ -178,6 +185,7 @@ class MainWindow(QMainWindow):
         left.addLayout(buttons)
         left.addWidget(self.plot, 1)
         left.addWidget(self.table)
+        left.addWidget(self.generator)
         side = QVBoxLayout()
         side.addWidget(self.controls)
         side.addWidget(self.cursors)

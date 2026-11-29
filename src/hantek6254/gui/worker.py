@@ -8,10 +8,14 @@ Errors:
 * Another TransportError (the scope is disconnected or USB failed): close the device, stop,
   emit `closed`, and try to open the device again every `retry_ms`.
 * Any other exception: `failed`, then stop.
+
+Generator: the worker sends the window's generator settings at each open (also after a
+reconnect) and switches the output off at shut-down.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from typing import Callable
@@ -20,6 +24,7 @@ from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 
 from ..acquisition.decode import decode
 from ..acquisition.interface import ScopeDevice
+from ..device.generator import GeneratorSettings
 from ..device.scope import CaptureError, Settings, Trigger
 from ..usb.transport import TransportError
 
@@ -50,12 +55,15 @@ class AcquisitionWorker(QObject):
     def __init__(self, device_factory: Callable[[], ScopeDevice], settings: Settings,
                  trigger: Trigger, probes=(1.0, 1.0, 1.0, 1.0), poll_ms: int = 5,
                  max_fps: float = 30.0, retry_ms: int = 2000,
-                 clock: Callable[[], float] = time.perf_counter):
+                 clock: Callable[[], float] = time.perf_counter,
+                 generator: GeneratorSettings | None = None):
         super().__init__()
         self._factory = device_factory
         self.settings = settings
         self.trigger = trigger
         self.probes = tuple(probes)
+        self.generator = generator
+        """The generator settings of the window. Sent at each open. None: not controlled."""
         self._poll_ms = poll_ms
         self._retry_ms = retry_ms
         self._min_interval = 1.0 / max_fps if max_fps else 0.0
@@ -92,6 +100,9 @@ class AcquisitionWorker(QObject):
             device.open()
             self.device = device
             rate = device.apply(self.settings)
+            if self.generator is not None:
+                # The output can be on from an earlier session: the window state wins.
+                device.set_generator(self.generator)
         except Exception as exc:  # noqa: BLE001  (every device error goes to the GUI)
             self._lose(device, exc)
             return
@@ -110,6 +121,18 @@ class AcquisitionWorker(QObject):
             self._handle(exc)
             return
         self.configured.emit(rate)
+
+    @pyqtSlot(object)
+    def set_generator(self, settings: GeneratorSettings) -> None:
+        self.generator = settings
+        if self.device is None:
+            return   # sent at the next open
+        try:
+            self.device.set_generator(settings)
+        except Exception as exc:  # noqa: BLE001
+            self._handle(exc)
+            return
+        self._armed = False   # arm again at the next tick, as after configure
 
     @pyqtSlot()
     def run(self) -> None:
@@ -135,6 +158,11 @@ class AcquisitionWorker(QObject):
         if self._retry is not None:
             self._retry.stop()
         self.stop()
+        if self.device is not None and self.generator is not None and self.generator.enabled:
+            try:
+                self.device.set_generator(dataclasses.replace(self.generator, enabled=False))
+            except Exception:  # noqa: BLE001  (the device can be gone already)
+                pass
         self._close_device()
 
     # Internals
