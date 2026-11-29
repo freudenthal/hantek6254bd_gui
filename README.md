@@ -72,6 +72,7 @@ it and the log holds the details.
 * **Run** — capture frames continuously.
 * **Stop** — stop the capture.
 * **Single** — capture one frame, then stop.
+* **Reset zoom** — show the time/div window again (see Zoom and scroll).
 
 ### Controls
 
@@ -136,6 +137,25 @@ the legend shows. The legend also shows a vertical position that is not 0. The h
 
 The status bar shows the state, the sample rate, the trigger status of the last frame, the frame
 count, and the frame rate.
+
+### Zoom and scroll
+
+Time/div sets the window: 10 divisions. Depth sets the number of points in the record, thus the
+sample rate. When the sample rate is at its maximum (fast time/div), a large depth gives a
+record that is longer than the window. Use zoom and scroll to see all of it.
+
+* **Mouse wheel** — zoom the time axis in or out around the mouse pointer.
+* **Left drag** on an empty part of the plot — scroll the time axis. A drag on the trigger level
+  line or on a cursor line moves that line.
+* **Right drag** — zoom the time axis.
+* **Double-click** or **Reset zoom** — show the time/div window again.
+
+The view stays inside the record and shows at least 20 samples. The voltage axis does not
+move. The axis label shows the zoom factor and the time between two ticks, for example
+`Time (50 ns/div, zoom ×3.3, 20 ns/tick)`. A new frame keeps the zoom. A change of time/div or
+horizontal position, and a record that you open, reset it. Zoom changes only the view: the
+scope settings and the measurements (full record) do not change. When a time cursor pair is
+fully out of the view, it moves into the view.
 
 ### Connection and errors
 

@@ -61,15 +61,16 @@ class Cursors(QGroupBox):
     def channel(self) -> int:
         return self.channel_box.currentIndex()
 
-    def set_view(self, timebase: float, center: float, scales, offsets) -> None:
-        """The time/div and screen centre in seconds, and the volts per division and vertical
-        position in divisions of each channel."""
-        self.timebase, self.center = timebase, center
+    def set_view(self, view: tuple[float, float], scales, offsets) -> None:
+        """The visible time range in seconds, and the volts per division and vertical
+        position in divisions of each channel. When neither time line is in the view, the
+        two lines move into it. Thus a zoom or scroll that leaves one line keeps the pair."""
+        low, high = view
+        self.center = (low + high) / 2
+        self.timebase = (high - low) / DIVISIONS_X
         self.scales, self.offsets = list(scales), list(offsets)
         if self.mode == TIME:
-            half = DIVISIONS_X / 2 * timebase
-            if not all(center - half <= line.value() <= center + half
-                       for line in self.time_lines):
+            if not any(low <= line.value() <= high for line in self.time_lines):
                 self._place_time()
         self._update()
 

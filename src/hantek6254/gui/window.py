@@ -25,10 +25,11 @@ from ..analysis.measure import measure
 from ..analysis.records import EXTENSION, Record, RecordError
 from ..device.scope import Settings, Trigger
 from .controls import (
-    CHANNEL_COLORS, DEFAULT_TIMEBASE, DEPTH, DIVISIONS_X, DIVISIONS_Y, ControlPanel,
-    format_rate, format_seconds, format_si, format_volts, timebase_rate, trigger_code,
+    CHANNEL_COLORS, DEFAULT_TIMEBASE, DEPTH, DIVISIONS_Y, ControlPanel,
+    format_rate, format_si, format_volts, timebase_rate, trigger_code,
 )
 from .cursors import Cursors
+from .view import axis_label, view_limits, view_ticks, window_range
 from .worker import RUNNING, SINGLE, STOPPED, AcquisitionWorker
 
 __all__ = ["MainWindow", "DEFAULT_SETTINGS", "DEFAULT_TRIGGER", "DEFAULT_LEVEL",
@@ -81,6 +82,8 @@ class MainWindow(QMainWindow):
         self.folder = Path.home()
         self._measured_at = -1.0
         self._frame_times: collections.deque[float] = collections.deque(maxlen=60)
+        self._window: tuple[float, float] | None = None
+        self._limits: tuple[float, float, float] | None = None
         self.setWindowTitle(f"Hantek 6254BD — {device_name}")
         self._build_ui()
 
@@ -112,9 +115,13 @@ class MainWindow(QMainWindow):
         self.plot.setLabel("left", "Divisions")
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.plot.showGrid(x=True, y=True, alpha=0.3)
-        self.plot.setMouseEnabled(x=False, y=False)
+        # Zoom and scroll: the wheel zooms the time axis around the mouse pointer, a left drag
+        # scrolls it, a right drag zooms it. The voltage axis does not move.
+        self.plot.setMouseEnabled(x=True, y=False)
         self.plot.setMenuEnabled(False)
         self.plot.hideButtons()
+        self.plot.getViewBox().sigXRangeChanged.connect(self._on_view_range)
+        self.plot.scene().sigMouseClicked.connect(self._on_plot_clicked)
         self.plot.getAxis("left").setTicks(
             [[(d, str(d)) for d in range(-DIVISIONS_Y, DIVISIONS_Y + 1)]])
         self.legend = self.plot.addLegend(offset=(10, 10))
@@ -136,11 +143,17 @@ class MainWindow(QMainWindow):
         self.run_button = QPushButton("Run")
         self.stop_button = QPushButton("Stop")
         self.single_button = QPushButton("Single")
+        self.reset_zoom_button = QPushButton("Reset zoom")
+        self.reset_zoom_button.setToolTip(
+            "Show the time/div window again. Mouse wheel: zoom. Drag: scroll. "
+            "Double-click: reset.")
         self.run_button.clicked.connect(self.request_run)
         self.stop_button.clicked.connect(self.request_stop)
         self.single_button.clicked.connect(self.request_single)
+        self.reset_zoom_button.clicked.connect(self.reset_zoom)
         buttons = QHBoxLayout()
-        for button in (self.run_button, self.stop_button, self.single_button):
+        for button in (self.run_button, self.stop_button, self.single_button,
+                       self.reset_zoom_button):
             button.setMinimumWidth(90)
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -215,14 +228,12 @@ class MainWindow(QMainWindow):
     def _show_settings(self) -> None:
         """Show the control values on the plot: legend, visible curves, axes, level line,
         cursors, and the last capture."""
-        timebase = self.controls.timebase
-        center = self.controls.center_time()
-        half = DIVISIONS_X // 2
-        self.plot.setXRange(center - half * timebase, center + half * timebase, padding=0)
-        self.plot.getAxis("bottom").setTicks(
-            [[(center + d * timebase, format_seconds(center + d * timebase))
-              for d in range(-half, half + 1)]])
-        self.plot.setLabel("bottom", f"Time ({format_seconds(timebase)}/div)")
+        window = window_range(self.controls.center_time(), self.controls.timebase)
+        if window != self._window:
+            self._window = window
+            self.reset_zoom()   # a time/div or horizontal position change
+        else:
+            self._update_limits()
         offsets = self.controls.offsets
         for ch, curve in enumerate(self.curves):
             on = ch in self.settings.channels
@@ -242,9 +253,49 @@ class MainWindow(QMainWindow):
         self.level_line.blockSignals(True)
         self.level_line.setValue(self.controls.level_volts / self.controls.scale(source) + offset)
         self.level_line.blockSignals(False)
-        self.cursors.set_view(timebase, center, [self.controls.scale(ch) for ch in range(4)],
-                              offsets)
+        self.cursors.set_view(self.view_range(),
+                              [self.controls.scale(ch) for ch in range(4)], offsets)
         self._draw()
+
+    # Zoom and scroll of the time axis. View only: the settings do not change.
+
+    def view_range(self) -> tuple[float, float]:
+        low, high = self.plot.getViewBox().viewRange()[0]
+        return float(low), float(high)
+
+    def reset_zoom(self) -> None:
+        """Show the time/div window: centre ± 5 divisions of the setting."""
+        self._update_limits()
+        self.plot.setXRange(*self._window, padding=0)
+        self._on_view_range()
+
+    def _update_limits(self) -> None:
+        """The view stays in the time/div window and the record of the last capture, and
+        shows at least MIN_SAMPLES sample periods."""
+        wave = self.capture.wave if self.capture is not None else None
+        record = (float(wave.time[0]), float(wave.time[-1])) \
+            if wave is not None and len(wave.time) > 1 else None
+        rate = wave.rate if wave is not None else self.settings.rate
+        limits = view_limits(self._window, record, rate)
+        if limits != self._limits:
+            self._limits = limits
+            low, high, span = limits
+            self.plot.getViewBox().setLimits(xMin=low, xMax=high, minXRange=span,
+                                             maxXRange=high - low)
+
+    def _on_view_range(self, *_args) -> None:
+        if self._window is None:
+            return
+        view = self.view_range()
+        timebase = self.controls.timebase
+        self.plot.getAxis("bottom").setTicks([view_ticks(self._window, view, timebase)])
+        self.plot.setLabel("bottom", axis_label(timebase, self._window, view))
+        self.cursors.set_view(view, [self.controls.scale(ch) for ch in range(4)],
+                              self.controls.offsets)
+
+    def _on_plot_clicked(self, event) -> None:
+        if event.double() and event.button() == Qt.MouseButton.LeftButton:
+            self.reset_zoom()
 
     def _draw(self) -> None:
         """Draw the last capture with the V/div and the vertical positions of now."""
@@ -349,6 +400,7 @@ class MainWindow(QMainWindow):
         self.controls.set_values(record.settings, record.time_div, record.source,
                                  record.slope == "Falling", record.level, record.probes)
         self._show_settings()
+        self.reset_zoom()
         self._update_measurements()
         self.state_label.setText(f"Replay: {path.name}")
         self.rate_label.setText(format_rate(record.rate))
@@ -430,6 +482,7 @@ class MainWindow(QMainWindow):
                                    self.controls.timebase)
         first = self.capture is None
         self.capture = Capture(wave, record)
+        self._update_limits()   # the zoom stays; the record ends may move
         self._draw()
         now = time.perf_counter()
         if self.state != RUNNING or now - self._measured_at >= MEASURE_INTERVAL_S:
