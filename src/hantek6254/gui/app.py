@@ -16,6 +16,7 @@ from ..device.calibration import (
     GainMatch,
     default_gain_path,
     default_trim_path,
+    default_volts_path,
 )
 from ..device.scope import Scope
 from ..usb.transport import TransportError
@@ -24,9 +25,10 @@ from .window import MainWindow
 
 
 def scope_factory():
-    """The real scope with the saved zero trim and gain match."""
+    """The real scope with the saved zero trim, gain match, and volts correction."""
     return functools.partial(Scope, zero_trim_path=default_trim_path(),
-                             gain_match_path=default_gain_path())
+                             gain_match_path=default_gain_path(),
+                             volts_cal_path=default_volts_path())
 
 
 def zero_calibration(path=None, factory=None, out=print) -> int:

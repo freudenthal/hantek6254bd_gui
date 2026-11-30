@@ -1,7 +1,8 @@
 """Conversion of raw frames to volts and time.
 
 One division is 25 ADC codes and code 128 is 0 V (references section 53). The factory table
-gives no gain correction, so the conversion uses the nominal scale.
+gives no gain correction. The volts correction of the frame (stage 135, measured against a DC
+reference) multiplies the nominal scale; it is 1 when the scope has no correction file.
 """
 
 from __future__ import annotations
@@ -18,11 +19,13 @@ CODE_MIN = 0
 CODE_MAX = 255
 
 
-def codes_to_volts(codes, volts_per_div: float, probe: float = 1.0) -> np.ndarray:
-    """Convert ADC codes to volts at the probe tip."""
+def codes_to_volts(codes, volts_per_div: float, probe: float = 1.0,
+                   gain: float = 1.0) -> np.ndarray:
+    """Convert ADC codes to volts at the probe tip. `gain` is the volts factor of the channel
+    and range (true volts / nominal volts)."""
     data = np.frombuffer(codes, dtype=np.uint8) if isinstance(codes, (bytes, bytearray)) \
         else np.asarray(codes)
-    return (data.astype(np.float64) - CENTER) * (volts_per_div * probe / CODES_PER_DIV)
+    return (data.astype(np.float64) - CENTER) * (volts_per_div * probe * gain / CODES_PER_DIV)
 
 
 def volts_to_code(volts: float, volts_per_div: float, probe: float = 1.0) -> float:
@@ -56,7 +59,7 @@ def decode(frame: Frame, probes=(1.0, 1.0, 1.0, 1.0)) -> Waveform:
     volts, clipped = [], []
     for ch, codes in zip(frame.channels, frame.data):
         raw = np.frombuffer(codes, dtype=np.uint8)
-        volts.append(codes_to_volts(raw, ranges[ch], probes[ch]))
+        volts.append(codes_to_volts(raw, ranges[ch], probes[ch], frame.gains[ch]))
         clipped.append(bool(raw.size) and bool(raw.min() == CODE_MIN or raw.max() == CODE_MAX))
     return Waveform(frame.channels, tuple(volts), time_axis(frame), frame.rate,
                     frame.triggered, tuple(clipped))

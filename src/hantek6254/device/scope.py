@@ -4,7 +4,8 @@ Adapted from bench_driver.py of hantek6254bd-mac (MIT, Michael Rong), which uses
 knowledge from libhantek6xx4 (BSD-2-Clause, Phil Vachon). See THIRD_PARTY_NOTICES.md.
 
 A frame holds raw unsigned 8-bit ADC codes. Code 128 is the centre of the screen and one
-division is 25 codes. Conversion to volts is not done here.
+division is 25 codes. Conversion to volts is not done here; the frame carries the volts factor
+of each channel (stage 135).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from .calibration import (
     Calibration,
     CalibrationError,
     GainMatch,
+    VoltsCal,
     ZeroTrim,
     branch_errors,
     fine_gain_writes,
@@ -145,6 +147,8 @@ class Frame:
     trigger_index: int | None
     start_address: int
     settings: Settings = field(repr=False, default=None)
+    gains: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    """Volts factor of each channel (0-3) at its range: true volts / nominal volts."""
 
 
 def relay_bits(volts_per_div: float, coupling: str) -> int:
@@ -206,7 +210,7 @@ class Scope:
     def __init__(self, transport: Transport | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic, zero_trim_path=None,
-                 gain_match_path=None):
+                 gain_match_path=None, volts_cal_path=None):
         self.transport = transport if transport is not None else Transport()
         self._sleep = sleep
         self._clock = clock
@@ -218,6 +222,9 @@ class Scope:
         self.gain_match_path = gain_match_path
         """File of the gain match (see calibrate_gain()). None: no match."""
         self.gain_match = GainMatch()
+        self.volts_cal_path = volts_cal_path
+        """File of the volts correction (stage 135). None: no correction."""
+        self.volts_cal = VoltsCal()
         self.device_id = ""
         self.dds_scale = 1.0
         """Generator amplitude scale from EEPROM 0x15E0 (see generator.dds_scale())."""
@@ -276,6 +283,12 @@ class Scope:
             if self.gain_match_path is not None:
                 try:
                     self.gain_match = GainMatch.load(self.gain_match_path, self.device_id)
+                except CalibrationError as exc:
+                    raise CaptureError(str(exc)) from exc
+            self.volts_cal = VoltsCal(device=self.device_id)
+            if self.volts_cal_path is not None:
+                try:
+                    self.volts_cal = VoltsCal.load(self.volts_cal_path, self.device_id)
                 except CalibrationError as exc:
                     raise CaptureError(str(exc)) from exc
             self._reset_state()
@@ -834,7 +847,10 @@ class Scope:
             raise CaptureError("Call apply() before arm().")
         if trigger.source not in self.channels:
             raise SettingsError(f"Trigger source {trigger.source} is not an enabled channel.")
-        center = min(255, max(0, round(trigger.level)))
+        # The level is a code of the nominal scale. Send the code whose corrected volts are
+        # the same (stage 135).
+        factor = self.volts_cal.factor(trigger.source, self.settings.ranges[trigger.source])
+        center = min(255, max(0, round(128 + (trigger.level - 128) / factor)))
         config = (trigger.source, bool(trigger.falling), center)
         if config != self._trigger_config:
             mask = (1 << self.lanes) - 1
@@ -877,7 +893,7 @@ class Scope:
         data = self.read_frozen(start)
         self._armed = None
         return Frame(data, self.channels, self.rate, self.depth, triggered, index, start,
-                     self.settings)
+                     self.settings, self.volts_cal.gains(self.settings.ranges))
 
     def read_frozen(self, address: int) -> tuple[bytes, ...]:
         """Read the record that starts at a ring address. Split it into channels."""

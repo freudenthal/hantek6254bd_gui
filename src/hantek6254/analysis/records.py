@@ -9,7 +9,8 @@ string for each channel), `rate` (Hz), `scales` (V/div at the BNC, 4), `probes` 
 `couplings` (4), `source` (0-based channel), `slope` ("Rising" or "Falling"), `level` (trigger
 level in volts at the probe tip), `trigger_index` (int or null), `time_div` (s), `channels`
 (1-based). A file can also have `averages` and `average` (averaged codes, one list for each
-channel).
+channel), and `gains` (the volts factor of each of the 4 channels, stage 135; only when a factor
+is not 1). `gains` is not in the upstream format.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from ..acquisition.decode import CENTER, CODES_PER_DIV, Waveform, codes_to_volts
+from ..device.calibration import VOLTS_FACTOR_LIMIT
 from ..device.scope import Frame, Settings, Trigger
 from ..device.timing import DEPTHS, MEMORY, RANGES
 
@@ -60,6 +62,8 @@ class Record:
     average: tuple[tuple[float, ...], ...] | None = None
     """Averaged codes from a file of another application, or None."""
     averages: int = 1
+    gains: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    """Volts factor of each channel (true volts / nominal volts, stage 135)."""
 
     @property
     def depth(self) -> int:
@@ -84,7 +88,8 @@ class Record:
                    tuple(float(v) for v in settings.ranges),
                    tuple(float(p) for p in probes), tuple(settings.coupling),
                    int(source), "Falling" if trigger.falling else "Rising",
-                   float(level), frame.trigger_index, float(time_div), tuple(frame.channels))
+                   float(level), frame.trigger_index, float(time_div), tuple(frame.channels),
+                   gains=tuple(float(g) for g in frame.gains))
 
     # Volts
 
@@ -96,7 +101,7 @@ class Record:
 
     def waveform(self) -> Waveform:
         time = (np.arange(self.depth, dtype=np.float64) - self.origin) / self.rate
-        volts = tuple(codes_to_volts(c, self.scales[ch], self.probes[ch])
+        volts = tuple(codes_to_volts(c, self.scales[ch], self.probes[ch], self.gains[ch])
                       for ch, c in zip(self.channels, self.codes()))
         clipped = tuple(bool(min(r) == 0 or max(r) == 255) for r in self.raw)
         return Waveform(tuple(self.channels), volts, time, self.rate,
@@ -123,6 +128,8 @@ class Record:
         }
         if self.average is not None and self.averages > 1:
             data.update(averages=self.averages, average=[list(a) for a in self.average])
+        if any(g != 1.0 for g in self.gains):
+            data["gains"] = [round(g, 6) for g in self.gains]
         return data
 
     def save(self, filename) -> None:
@@ -174,6 +181,12 @@ class Record:
             raise RecordError(f"Record version {version!r} is not supported. Use 1 or 2.")
         average = data.pop("average", None)
         averages = data.pop("averages", 1)
+        gains = data.pop("gains", [1.0] * 4)
+        if (not isinstance(gains, list) or len(gains) != 4
+                or not all(isinstance(g, (int, float)) and not isinstance(g, bool)
+                           and VOLTS_FACTOR_LIMIT[0] <= g <= VOLTS_FACTOR_LIMIT[1]
+                           for g in gains)):
+            raise RecordError("The volts factors (gains) are not valid.")
         ids = data.pop("channels")
         if (not isinstance(ids, list) or not ids
                 or any(type(i) is not int or i not in range(1, 5) for i in ids)
@@ -228,7 +241,8 @@ class Record:
             average = tuple(tuple(float(v) for v in a) for a in average)
         return cls(raw, float(rate), tuple(float(s) for s in scales),
                    tuple(float(p) for p in probes), couplings, source, slope, float(level),
-                   index, float(time_div), channels, average, averages)
+                   index, float(time_div), channels, average, averages,
+                   tuple(float(g) for g in gains))
 
     def write_csv(self, filename) -> None:
         """Write time, volts, and codes of each sample. The header is as upstream:
@@ -236,8 +250,8 @@ class Record:
         unit = "avg_V" if self.average is not None and self.averages > 1 else "V"
         time = (np.arange(self.depth) - self.origin) / self.rate
         codes = self.codes()
-        volts = [(c - CENTER) * self.scales[ch] * self.probes[ch] / CODES_PER_DIV
-                 for ch, c in zip(self.channels, codes)]
+        volts = [(c - CENTER) * self.scales[ch] * self.probes[ch] * self.gains[ch]
+                 / CODES_PER_DIV for ch, c in zip(self.channels, codes)]
         raw = [np.frombuffer(r, dtype=np.uint8) for r in self.raw]
         with open(filename, "w", newline="", encoding="ascii") as out:
             writer = csv.writer(out)

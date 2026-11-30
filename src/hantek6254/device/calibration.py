@@ -475,3 +475,80 @@ def default_trim_path() -> Path:
     """Zero trim file in the user data directory."""
     base = os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share"
     return Path(base) / "hantek6254" / "zero-trim.json"
+
+
+# Volts correction (stage 135). The scope reads 1.5-5.8 % low against a DC reference, by
+# channel and range (G-13). The factor of each channel and range comes from a measurement
+# against a reference (stage 135: the FNIRSI 2C53T meter); the decode multiplies by it.
+
+VOLTS_CAL_VERSION = 1
+VOLTS_FACTOR_LIMIT = (0.85, 1.2)
+
+
+class VoltsCal:
+    """Volts factor (true volts / nominal volts) by (channel, range index). Factor 1 for a
+    range with no entry."""
+
+    def __init__(self, factors: dict | None = None, device: str = "", reference: str = ""):
+        self.factors: dict[tuple[int, int], float] = dict(factors or {})
+        self.device = device
+        self.reference = reference
+        """What the factors were measured against (text)."""
+
+    def __len__(self) -> int:
+        return len(self.factors)
+
+    def factor(self, channel: int, volts_per_div: float) -> float:
+        return self.factors.get((channel, RANGES.index(volts_per_div)), 1.0)
+
+    def gains(self, ranges) -> tuple[float, ...]:
+        """The factor of each channel at its range."""
+        return tuple(self.factor(ch, v) for ch, v in enumerate(ranges))
+
+    def set(self, channel: int, volts_per_div: float, factor: float) -> None:
+        if not VOLTS_FACTOR_LIMIT[0] <= float(factor) <= VOLTS_FACTOR_LIMIT[1]:
+            raise CalibrationError(f"Volts factor {factor!r} of CH{channel + 1} at "
+                                   f"{volts_per_div:g} V/div is not valid.")
+        self.factors[(channel, RANGES.index(volts_per_div))] = float(factor)
+
+    def to_json(self) -> str:
+        items = [[ch, r, round(f, 6)] for (ch, r), f in sorted(self.factors.items())]
+        return json.dumps({"version": VOLTS_CAL_VERSION, "device": self.device,
+                           "reference": self.reference, "gain": items}, indent=1)
+
+    @classmethod
+    def from_json(cls, text: str) -> "VoltsCal":
+        data = json.loads(text)
+        if data.get("version") != VOLTS_CAL_VERSION:
+            raise CalibrationError(f"Volts correction version {data.get('version')!r} is not "
+                                   "known.")
+        factors = {}
+        for ch, r, f in data["gain"]:
+            if (type(ch) is not int or ch not in range(4) or type(r) is not int
+                    or r not in range(len(RANGES))
+                    or not VOLTS_FACTOR_LIMIT[0] <= float(f) <= VOLTS_FACTOR_LIMIT[1]):
+                raise CalibrationError(f"Volts correction entry {[ch, r, f]!r} is not valid.")
+            factors[(ch, r)] = float(f)
+        return cls(factors, str(data.get("device", "")), str(data.get("reference", "")))
+
+    def save(self, path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.to_json(), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path, device: str) -> "VoltsCal":
+        """Load the correction of `device`. A missing file or a file of another scope gives no
+        correction. A damaged file raises CalibrationError."""
+        path = Path(path)
+        if not path.is_file():
+            return cls(device=device)
+        try:
+            cal = cls.from_json(path.read_text(encoding="utf-8"))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CalibrationError(f"Volts correction file {path} is damaged: {exc}") from exc
+        return cal if cal.device == device else cls(device=device)
+
+
+def default_volts_path() -> Path:
+    return default_trim_path().with_name("volts-cal.json")
