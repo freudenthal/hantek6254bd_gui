@@ -1,7 +1,8 @@
 """One-click start on Windows (stage 110): icon, log file, error box, and shortcuts.
 
 `hantek6254-gui.exe` (a GUI entry point, no console) runs `gui_main()`. With no console, an
-error at start would not be seen, so it goes to a log file and a message box.
+error at start would not be seen, so it goes to a log file and a message box. Stage 170: the
+console entry `main()` also writes the log and sets the same hook (`install_hook()`).
 """
 
 from __future__ import annotations
@@ -13,8 +14,9 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
+from typing import Callable
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt, QThread
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -110,17 +112,56 @@ def setup_log(path: Path | None = None) -> Path:
     return path
 
 
+on_error: Callable[[], None] | None = None
+"""Stop action that report_error() runs before it shows a box. main() sets it to the
+window's request_stop.emit, so acquisition stops before the box (stage 170)."""
+_box_open = False
+
+
 def report_error(exc_type, exc, tb, path: Path | None = None):
     """Write the traceback to the log and show it in a message box. Return the application
-    (the caller keeps it while the box is open)."""
+    (the caller keeps it while the box is open).
+
+    One box at a time: while a box is open, a new error goes to the log only. A box only on
+    the GUI thread; on another thread the error goes to the log only (stage 170)."""
+    global _box_open
     text = "".join(traceback.format_exception(exc_type, exc, tb))
     log.error("Unexpected error:\n%s", text)
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    if _box_open or QThread.currentThread() is not app.thread():
+        return app
+    if on_error is not None:
+        try:
+            on_error()
+        except Exception:  # noqa: BLE001  (the box must still show)
+            log.exception("The stop action before the error box failed.")
     box = QMessageBox(QMessageBox.Icon.Critical, APP_NAME,
                       f"{exc_type.__name__}: {exc}\n\nDetails are in {path or log_path()}.")
     box.setDetailedText(text)
-    box.exec()
+    _box_open = True
+    try:
+        box.exec()
+    finally:
+        _box_open = False
     return app
+
+
+def install_hook(path: Path | None = None):
+    """Set sys.excepthook for both entries (main() and gui_main()): print the traceback to
+    stderr, write it to the log, and show report_error(). PyQt6 calls the hook for an
+    exception in a slot (with the default hook it aborts). Return the hook."""
+
+    def hook(exc_type, exc, tb):
+        if sys.stderr is not None:   # None in hantek6254-gui.exe (no console)
+            try:
+                traceback.print_exception(exc_type, exc, tb, file=sys.stderr)
+            except Exception:  # noqa: BLE001  (the log and the box still follow)
+                pass
+        report_error(exc_type, exc, tb, path)
+
+    hook.launcher_log = path or log_path()
+    sys.excepthook = hook
+    return hook
 
 
 def set_app_id() -> None:

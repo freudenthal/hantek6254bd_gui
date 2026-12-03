@@ -98,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
         return gain_calibration()
     if args.install_shortcut or args.remove_shortcut:
         return shortcut_command(args.install_shortcut)
+    # Both entries write the log and set the hook (stage 170): with the default hook PyQt6
+    # aborts on an exception in a slot, and the generator is not switched off.
+    path = launcher.setup_log()
+    launcher.install_hook(path)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setWindowIcon(launcher.app_icon())
     pg.setConfigOptions(antialias=True)
@@ -109,10 +113,14 @@ def main(argv: list[str] | None = None) -> int:
     # plot parts in a bad order (pyqtgraph legend error).
     window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     window.resize(1400, 760)
-    window.show()
-    if args.record:
-        window.open_record(args.record)
-    return app.exec()
+    launcher.on_error = window.request_stop.emit
+    try:
+        window.show()
+        if args.record:
+            window.open_record(args.record)
+        return app.exec()
+    finally:
+        launcher.on_error = None
 
 
 def shortcut_command(install: bool, out=print, run=None) -> int:
@@ -137,11 +145,7 @@ def gui_main(argv: list[str] | None = None) -> int:
     path = launcher.setup_log()
     launcher.set_app_id()
     launcher.log.info("Start %s", " ".join(sys.argv))
-
-    def hook(exc_type, exc, tb):
-        launcher.report_error(exc_type, exc, tb, path)
-
-    sys.excepthook = hook
+    launcher.install_hook(path)
     try:
         code = main(argv)
     except Exception:

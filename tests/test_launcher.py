@@ -3,6 +3,8 @@
 import os
 import subprocess
 import sys
+import threading
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -141,3 +143,116 @@ def test_shortcut_command_output(local, monkeypatch):
 
 def test_gui_executable_is_next_to_python():
     assert launcher.gui_executable().parent == launcher.Path(sys.executable).parent
+
+
+# Stage 170: one box at a time, GUI thread only, stop action, the same hook for main().
+
+def test_second_error_while_the_box_is_open_goes_to_the_log_only(local, monkeypatch):
+    path = launcher.setup_log()
+    shown = []
+
+    def exec_(box):
+        shown.append(box.text())
+        try:
+            raise KeyError("second")
+        except KeyError:
+            launcher.report_error(*sys.exc_info(), path)
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", exec_)
+    try:
+        raise ValueError("first")
+    except ValueError:
+        launcher.report_error(*sys.exc_info(), path)
+    assert len(shown) == 1 and "ValueError: first" in shown[0]
+    text = path.read_text(encoding="utf-8")
+    assert text.count("Unexpected error") == 2 and "KeyError: 'second'" in text
+    try:
+        raise ValueError("third")
+    except ValueError:
+        launcher.report_error(*sys.exc_info(), path)
+    assert len(shown) == 2   # the guard is free again after the box
+
+
+def test_error_on_another_thread_is_logged_with_no_box(local, boxes):
+    path = launcher.setup_log()
+
+    def work():
+        try:
+            raise RuntimeError("worker thread")
+        except RuntimeError:
+            launcher.report_error(*sys.exc_info(), path)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    assert boxes == []
+    assert "RuntimeError: worker thread" in path.read_text(encoding="utf-8")
+
+
+def test_stop_action_runs_before_the_box(local, monkeypatch):
+    path = launcher.setup_log()
+    order = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: order.append("box") or 0)
+    monkeypatch.setattr(launcher, "on_error", lambda: order.append("stop"))
+    try:
+        raise ValueError("x")
+    except ValueError:
+        launcher.report_error(*sys.exc_info(), path)
+    assert order == ["stop", "box"]
+
+    def broken():
+        raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(launcher, "on_error", broken)
+    order.clear()
+    try:
+        raise ValueError("y")
+    except ValueError:
+        launcher.report_error(*sys.exc_info(), path)
+    assert order == ["box"]
+    assert "stop action" in path.read_text(encoding="utf-8")
+
+
+def test_install_hook_prints_logs_and_shows(local, boxes, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    path = launcher.setup_log()
+    hook = launcher.install_hook(path)
+    assert sys.excepthook is hook and hook.launcher_log == path
+    try:
+        raise ValueError("hooked")
+    except ValueError:
+        sys.excepthook(*sys.exc_info())
+    assert "ValueError: hooked" in capsys.readouterr().err
+    assert "ValueError: hooked" in boxes[0][0]
+    assert "ValueError: hooked" in path.read_text(encoding="utf-8")
+
+
+def test_main_sets_up_the_log_and_the_hook(local, monkeypatch):
+    windows = []
+
+    class FakeWindow:
+        request_stop = types.SimpleNamespace(emit=lambda: None)
+
+        def __init__(self, **kwargs):
+            windows.append(self)
+
+        def resize(self, *size):
+            pass
+
+        def setAttribute(self, *args):
+            pass
+
+        def show(self):
+            seen.append(launcher.on_error)
+
+    seen = []
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(app_module, "MainWindow", FakeWindow)
+    monkeypatch.setattr(QApplication, "exec", lambda self: 0)
+    assert app_module.main(["--simulated"]) == 0
+    path = local / "hantek6254.log"
+    assert getattr(sys.excepthook, "launcher_log", None) == path
+    assert sys.excepthook.__qualname__ == launcher.install_hook(path).__qualname__
+    assert [h.baseFilename for h in launcher.log.handlers] == [str(path)]
+    assert seen == [FakeWindow.request_stop.emit] and launcher.on_error is None

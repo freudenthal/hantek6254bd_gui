@@ -14,6 +14,10 @@ Errors:
 
 Generator: the worker sends the window's generator settings at each open (also after a
 reconnect) and switches the output off at shut-down.
+
+Calibration status (stage 170): after a successful open, `opened` carries the rate and a
+`CalStatus` of the device: which per-unit files are in use. `cal_status()` reads attributes
+only (getattr: the simulated device has none), in the worker thread, with no USB I/O.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
+from pathlib import Path
 from typing import Callable
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
@@ -44,9 +49,43 @@ def describe(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+@dataclasses.dataclass(frozen=True)
+class CalStatus:
+    """The per-unit calibration of an open device. A count of 0: not in use. A path of None:
+    the device has no path for that file."""
+
+    device_id: str = ""
+    zero: int = 0
+    gain: int = 0
+    volts: int = 0
+    zero_path: Path | None = None
+    gain_path: Path | None = None
+    volts_path: Path | None = None
+    generator: bool = False
+    """The volts correction file has a generator trim (stage 140)."""
+
+
+def cal_status(device) -> CalStatus:
+    """Read the calibration status of `device` from its attributes (no I/O)."""
+
+    def count(name: str) -> int:
+        data = getattr(device, name, None)
+        return len(data) if data is not None else 0
+
+    def path(name: str) -> Path | None:
+        value = getattr(device, name, None)
+        return Path(value) if value is not None else None
+
+    return CalStatus(str(getattr(device, "device_id", "") or ""), count("zero_trim"),
+                     count("gain_match"), count("volts_cal"), path("zero_trim_path"),
+                     path("gain_match_path"), path("volts_cal_path"),
+                     getattr(getattr(device, "volts_cal", None), "generator", None) is not None)
+
+
 class AcquisitionWorker(QObject):
-    opened = pyqtSignal(float)
-    """The device is open and the settings are applied. The value is the actual sample rate."""
+    opened = pyqtSignal(float, object)
+    """The device is open and the settings are applied. The values are the actual sample rate
+    and the CalStatus of the device (stage 170)."""
     closed = pyqtSignal(str)
     """The device did not open, or it was lost. After a TransportError the worker tries again
     every retry_ms. After a permanent error at open, `failed` follows and there is no retry."""
@@ -114,7 +153,7 @@ class AcquisitionWorker(QObject):
         except Exception as exc:  # noqa: BLE001  (every device error goes to the GUI)
             self._fail_open(device, exc)
             return
-        self.opened.emit(rate)
+        self.opened.emit(rate, cal_status(device))
 
     @pyqtSlot(object, object, object)
     def configure(self, settings: Settings, trigger: Trigger, probes) -> None:

@@ -6,17 +6,18 @@ from __future__ import annotations
 
 import collections
 import datetime
+import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import pyqtgraph as pg
-from PyQt6.QtCore import QMetaObject, Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QKeySequence
+from PyQt6.QtCore import QMetaObject, QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QKeySequence, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..acquisition.decode import CODES_PER_DIV, Waveform
@@ -32,7 +33,64 @@ from .controls import (
 from .cursors import Cursors
 from .generator_panel import GeneratorPanel
 from .view import axis_label, view_limits, view_ticks, window_range
-from .worker import RUNNING, SINGLE, STOPPED, AcquisitionWorker
+from .worker import RUNNING, SINGLE, STOPPED, AcquisitionWorker, CalStatus
+
+log = logging.getLogger("hantek6254")
+"""The logger of launcher.log (the log file when an entry has set it up)."""
+
+
+class ElidedLabel(QLabel):
+    """A label that shows its text elided at its width. text() and the tooltip keep the full
+    text, and the label cannot make the window wider (stage 170)."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setToolTip(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802  (Qt name)
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802  (Qt name)
+        return QSize(0, super().minimumSizeHint().height())
+
+    def displayed_text(self) -> str:
+        """The text as the label paints it."""
+        return self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
+                                             self.contentsRect().width())
+
+    def paintEvent(self, event) -> None:  # noqa: N802  (Qt name)
+        painter = QPainter(self)
+        painter.drawText(self.contentsRect(), int(self.alignment().value),
+                         self.displayed_text())
+        painter.end()
+
+
+CAL_WORDS = (("zero", "zero", "Zero trim"), ("gain", "gain", "Gain match"),
+             ("volts", "volts", "Volts correction"))
+"""(CalStatus field, word in the label, name in the tooltip)."""
+
+
+def cal_text(cal: CalStatus) -> str:
+    """`Cal: zero gain volts`: a word becomes `-` when that file is not in use."""
+    return "Cal: " + " ".join(word if getattr(cal, field) else "-"
+                              for field, word, _ in CAL_WORDS)
+
+
+def cal_tooltip(cal: CalStatus) -> str:
+    lines = [f"Device: {cal.device_id or 'unknown'}"]
+    for field, _, name in CAL_WORDS:
+        count, path = getattr(cal, field), getattr(cal, f"{field}_path")
+        if count:
+            state = f"in use ({count} entries)"
+        elif path is None or not path.is_file():
+            state = "no file"
+        else:
+            state = "not used (another scope or empty)"
+        lines.append(f"{name}: {state}" + (f", {path}" if path is not None else ""))
+    lines.append(f"Generator trim: {'yes' if cal.generator else 'no'}")
+    return "\n".join(lines)
 
 __all__ = ["MainWindow", "DEFAULT_SETTINGS", "DEFAULT_TRIGGER", "DEFAULT_LEVEL",
            "CHANNEL_COLORS", "format_volts", "format_rate"]
@@ -87,6 +145,9 @@ class MainWindow(QMainWindow):
         self._frame_times: collections.deque[float] = collections.deque(maxlen=60)
         self._window: tuple[float, float] | None = None
         self._limits: tuple[float, float, float] | None = None
+        self._log_last: str | None = None
+        self._log_level = logging.INFO
+        self._log_repeats = 0
         self.setWindowTitle(f"Hantek 6254BD — {device_name}")
         self._build_ui()
 
@@ -223,10 +284,11 @@ class MainWindow(QMainWindow):
         self.trigger_label = QLabel("")
         self.frames_label = QLabel("Frames: 0")
         self.fps_label = QLabel("")
-        self.message_label = QLabel("")
+        self.cal_label = QLabel("")
+        self.message_label = ElidedLabel("")
         bar = self.statusBar()
         for label in (self.state_label, self.rate_label, self.trigger_label, self.frames_label,
-                      self.fps_label):
+                      self.fps_label, self.cal_label):
             label.setStyleSheet("padding: 0 12px 0 4px")
             bar.addWidget(label)
         bar.addWidget(self.message_label, 1)
@@ -446,8 +508,28 @@ class MainWindow(QMainWindow):
 
     # Worker signals. They run in the GUI thread.
 
-    def _on_opened(self, rate: float) -> None:
+    def _log(self, level: int, text: str) -> None:
+        """Log a device event. A line equal to the last one only counts; the next different
+        line (or the close) first writes the count."""
+        if text == self._log_last:
+            self._log_repeats += 1
+            return
+        self._log_flush()
+        log.log(level, text)
+        self._log_last, self._log_level = text, level
+
+    def _log_flush(self) -> None:
+        if self._log_repeats:
+            log.log(self._log_level, "The last message repeated %d times.", self._log_repeats)
+            self._log_repeats = 0
+
+    def _on_opened(self, rate: float, cal: CalStatus | None = None) -> None:
+        cal = cal or CalStatus()
         self.device_ready = True
+        self.cal_label.setText(cal_text(cal))
+        self.cal_label.setToolTip(cal_tooltip(cal))
+        self._log(logging.INFO, f"Device opened: {format_rate(rate)}, "
+                                f"{cal.device_id or 'no device id'}, {cal_text(cal)}")
         if not self.replay_name:
             self.rate_label.setText(format_rate(rate))
             self.state_label.setText(STOPPED)
@@ -455,10 +537,14 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _on_closed(self, message: str) -> None:
+        self._log(logging.WARNING, f"Device closed: {message}")
         self.device_ready = False
         self.state = STOPPED
         self.state_label.setText(NO_DEVICE)
         self.rate_label.setText("")
+        for label in (self.fps_label, self.trigger_label, self.cal_label):
+            label.setText("")
+        self.cal_label.setToolTip("")
         self.message_label.setText(f"{message} Trying again.")
         self._update_buttons()
 
@@ -480,6 +566,7 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def _on_failed(self, message: str) -> None:
+        self._log(logging.WARNING, f"Error: {message}")
         self.message_label.setText(f"Error: {message}")
         self._update_buttons()
 
@@ -518,4 +605,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802  (Qt name)
         self.shutdown()
+        self._log_flush()
         super().closeEvent(event)

@@ -1,8 +1,11 @@
 """GUI tests. They run offscreen with the simulated device (invariants I-03 and I-04)."""
 
+import logging
 import os
+import sys
 import threading
 import time
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -58,6 +61,21 @@ def make_window(qapp):
         window.close()
         window.deleteLater()
     QApplication.processEvents()
+
+
+@pytest.fixture
+def app_env(monkeypatch, tmp_path):
+    """For a test that calls app.main(): the user files in tmp_path; sys.excepthook and the
+    stop action restored; the log handlers removed and closed after (stage 170)."""
+    from hantek6254.gui import launcher
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(launcher, "on_error", None)
+    yield tmp_path
+    for handler in list(launcher.log.handlers):
+        launcher.log.removeHandler(handler)
+        handler.close()
 
 
 def buttons(window):
@@ -180,6 +198,8 @@ def test_open_error_shows_and_disables_buttons(make_window):
     assert window.message_label.text() == "DeviceNotFound: No scope found. Trying again."
     assert window.state_label.text() == "No device"
     assert buttons(window) == (False, False, False)
+    assert window.fps_label.text() == "" and window.trigger_label.text() == ""
+    assert window.cal_label.text() == ""
 
 
 class Plug:
@@ -228,6 +248,9 @@ def test_disconnect_during_run_and_reconnect(make_window):
     assert wait_until(lambda: window.state_label.text() == "No device")
     assert window.message_label.text().startswith("DeviceNotFound: The scope is disconnected.")
     assert buttons(window) == (False, False, False)
+    # Stage 170: the live labels do not keep the last values.
+    assert window.fps_label.text() == "" and window.trigger_label.text() == ""
+    assert window.cal_label.text() == ""
     assert not plug.devices[0].is_open
     plug.connected = True
     assert wait_until(lambda: window.device_ready)
@@ -486,10 +509,12 @@ def test_open_bad_record_shows_error(make_window, tmp_path, monkeypatch):
     assert window.state_label.text() == "Stopped"
 
 
-def test_app_opens_record_argument(qapp, monkeypatch):
+def test_app_opens_record_argument(qapp, monkeypatch, app_env):
     from hantek6254.gui import app
 
     class FakeWindow:
+        request_stop = types.SimpleNamespace(emit=lambda: None)
+
         def __init__(self, **kwargs):
             self.kwargs, self.opened = kwargs, []
             windows.append(self)
@@ -679,7 +704,7 @@ def test_gain_calibration_with_damaged_zero_trim_fails(tmp_path):
     assert lines[-1].startswith("Gain match failed:") and str(bad) in lines[-1]
 
 
-def test_app_main_uses_the_scope_factory(qapp, monkeypatch, tmp_path):
+def test_app_main_uses_the_scope_factory(qapp, monkeypatch, tmp_path, app_env):
     from hantek6254.device import Scope
     from hantek6254.device.calibration import (default_gain_path, default_trim_path,
                                                default_volts_path)
@@ -688,6 +713,8 @@ def test_app_main_uses_the_scope_factory(qapp, monkeypatch, tmp_path):
     windows = []
 
     class FakeWindow:
+        request_stop = types.SimpleNamespace(emit=lambda: None)
+
         def __init__(self, **kwargs):
             self.kwargs = kwargs
             windows.append(self)
@@ -712,3 +739,108 @@ def test_app_main_uses_the_scope_factory(qapp, monkeypatch, tmp_path):
                                 "gain_match_path": default_gain_path(),
                                 "volts_cal_path": default_volts_path()}
     assert default_volts_path().parent == tmp_path / "hantek6254"
+
+
+# Stage 170: error box, device log, message label, calibration status.
+
+def test_slot_error_gives_one_box_and_stops(make_window, app_env, monkeypatch):
+    from hantek6254.gui import launcher
+
+    path = launcher.setup_log()
+    launcher.install_hook(path)   # before a slot can raise (else PyQt6 aborts)
+    boxes = []
+
+    def exec_(box):
+        boxes.append(box.text())
+        settle(0.3)   # the event loop runs while the box is open
+        return 0
+
+    def broken(self, frame, wave, probes):
+        raise ValueError("draw failed")
+
+    monkeypatch.setattr(QMessageBox, "exec", exec_)
+    monkeypatch.setattr(MainWindow, "_on_frame", broken)
+    window = make_window()
+    monkeypatch.setattr(launcher, "on_error", window.request_stop.emit)
+    window.run_button.click()
+    assert wait_until(lambda: boxes)
+    assert wait_until(lambda: window.state == "Stopped")
+    settle(0.3)
+    assert len(boxes) == 1 and "ValueError: draw failed" in boxes[0]
+    text = path.read_text(encoding="utf-8")
+    assert text.count("Unexpected error") >= 1 and "ValueError: draw failed" in text
+    assert window.state == "Stopped" and buttons(window) == (True, False, True)
+
+
+def test_device_events_go_to_the_log_with_repeats_collapsed(make_window, caplog):
+    window = make_window()
+    caplog.set_level(logging.INFO, logger="hantek6254")
+    caplog.clear()
+    for _ in range(10):
+        window._on_failed("CaptureError: No frame in 2.0 s.")
+    window._on_opened(1e6, None)
+    records = [r for r in caplog.records if r.name == "hantek6254"]
+    lines = [r.getMessage() for r in records]
+    assert lines.count("Error: CaptureError: No frame in 2.0 s.") == 1
+    assert lines[1] == "The last message repeated 9 times."
+    assert len(lines) == 3 and lines[2].startswith("Device opened:")
+    assert [r.levelno for r in records] == [logging.WARNING, logging.WARNING, logging.INFO]
+    caplog.clear()
+    window._on_closed("DeviceNotFound: The scope is disconnected.")
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == "hantek6254"] == [
+        (logging.WARNING, "Device closed: DeviceNotFound: The scope is disconnected.")]
+
+
+def test_long_message_is_elided_and_does_not_widen_the_window(make_window):
+    window = make_window()
+    before = window.minimumSizeHint().width()
+    text = "DeviceNotFound: " + "no scope found, check the cable and the driver " * 7
+    assert len(text) > 300
+    window.message_label.setText(text)
+    QApplication.processEvents()
+    assert window.minimumSizeHint().width() <= before
+    label = window.message_label
+    assert label.text() == text and label.toolTip() == text
+    label.resize(200, label.height())
+    shown = label.displayed_text()
+    assert shown.endswith("…") and len(shown) < len(text)
+    assert not label.grab().isNull()   # paintEvent runs
+
+
+def test_cal_label_with_the_simulated_device(make_window):
+    window = make_window()
+    assert window.cal_label.text() == "Cal: - - -"
+    tip = window.cal_label.toolTip()
+    assert "Zero trim: no file" in tip and "Generator trim: no" in tip
+
+
+def test_cal_label_shows_the_volts_file_of_the_device(make_window, tmp_path):
+    from hantek6254.device.calibration import VoltsCal
+
+    probe = fake_usb_scope()
+    probe.open()
+    device_id = probe.device_id
+    probe.close()
+    path = tmp_path / "volts-cal.json"
+    cal = VoltsCal(device=device_id)
+    cal.set(0, 1.0, 1.02)
+    cal.save(path)
+    window = make_window(lambda: fake_usb_scope(volts_cal_path=path))
+    assert wait_until(lambda: window.device_ready)
+    assert window.cal_label.text() == "Cal: - - volts"
+    tip = window.cal_label.toolTip()
+    assert "Volts correction: in use (1 entries)" in tip and str(path) in tip
+    assert f"Device: {device_id or 'unknown'}" in tip
+
+    missing = tmp_path / "none.json"
+    window = make_window(lambda: fake_usb_scope(volts_cal_path=missing))
+    assert wait_until(lambda: window.device_ready)
+    assert window.cal_label.text() == "Cal: - - -"
+    assert f"Volts correction: no file, {missing}" in window.cal_label.toolTip()
+
+    other = tmp_path / "other.json"
+    VoltsCal({(0, 8): 1.02}, device="another scope").save(other)
+    window = make_window(lambda: fake_usb_scope(volts_cal_path=other))
+    assert wait_until(lambda: window.device_ready)
+    assert window.cal_label.text() == "Cal: - - -"
+    assert "Volts correction: not used (another scope or empty)" in window.cal_label.toolTip()
