@@ -26,6 +26,7 @@ from .calibration import (
     FINE_GAIN_STEP,
     FULL_SCALE,
     FULL_SCALE_LIMIT,
+    FULL_SCALE_STEP,
     AmplitudeTable,
     Calibration,
     CalibrationError,
@@ -417,6 +418,12 @@ class Scope:
             rate, divider, multiplier = sampling_clock(settings.rate, lanes)
         except ValueError as exc:
             raise SettingsError(str(exc)) from exc
+        # cmd 0x10 sends the window as uint32 clock ticks (stage 150: a low rate gave
+        # struct.error after the route and relay writes).
+        if max(capture_window(settings.depth, lanes, rate)) > 0xFFFFFFFF:
+            raise SettingsError(
+                f"Rate {rate:g} Sa/s is too low for depth {settings.depth}: the capture window "
+                "is more than 0xFFFFFFFF clock ticks.")
         return lanes, rate, divider, multiplier
 
     def apply(self, settings: Settings) -> float:
@@ -433,6 +440,9 @@ class Scope:
         # two ADC inputs on one channel make CH3 read 1 % high, stage 107.)
         order = lane_order(channels)
         old = self.settings
+        # Until the last write is done the scope state is not known: a failure then makes the
+        # next apply() send all (stage 150).
+        self.settings = None
         route_changed = old is None or self.adc_inputs != adc_inputs or self.channels != channels
         if route_changed:
             self._route(adc_inputs, order)
@@ -720,7 +730,7 @@ class Scope:
         """Return {(channel, group): (volts per div, low code, high code)} of usable signals."""
         return {key: ranges[0] for key, ranges in self._scan_signals().items()}
 
-    def _match_fullscale(self, match, ch, group, adc_inputs, rate, volts, level, ref) -> None:
+    def _match_fullscale(self, match, ch, group, adc_inputs, rate, volts, level, ref) -> float:
         """Full scale code from two points (the default, and 10 codes below)."""
         default = FULL_SCALE[adc_inputs]
         a0 = self._phase_amplitudes(ch, (ch,), rate, volts, level, channel_gain=False,
@@ -873,27 +883,33 @@ class Scope:
         if self._armed is None:
             raise CaptureError("Call arm() before poll().")
         self._cmd(CMD_STATUS)
-        status = self.transport.bulk_read(512)[0]
+        reply = self.transport.bulk_read(512)
+        # From here an exception leaves the capture not armed; only "not ready" keeps it.
+        armed, self._armed = self._armed, None
+        if len(reply) < 1:
+            raise CaptureError(f"Short status reply: {len(reply)} bytes")
+        status = reply[0]
         if not status & STATUS_READY:
+            self._armed = armed
             return None
         triggered = bool(status & STATUS_TRIGGERED)
-        if not triggered and not self._armed.auto:
-            self._armed = None
+        if not triggered and not armed.auto:
             raise CaptureError(f"Normal capture completed with no edge (status 0x{status:02X}).")
         self._cmd(CMD_ADDRESSES)
-        trigger_addr, end_addr, phase = struct.unpack_from("<HHB", self.transport.bulk_read(512))
+        reply = self.transport.bulk_read(512)
+        if len(reply) < 5:
+            raise CaptureError(f"Short address reply: {len(reply)} bytes")
+        trigger_addr, end_addr, phase = struct.unpack_from("<HHB", reply)
         length = self.depth * self.lanes
         start = start_address(trigger_addr, end_addr, length, triggered)
         index = None
         if triggered:
             after = capture_window(self.depth, self.lanes, self.rate)[1]
             index = trigger_index(trigger_addr, end_addr, start, phase, self.lanes, self.rate,
-                                  after, self._armed.falling, self.multiplier)
+                                  after, armed.falling, self.multiplier)
             if not 0 <= index < self.depth:
-                self._armed = None
                 raise CaptureError(f"Trigger index {index} is outside the record.")
         data = self.read_frozen(start)
-        self._armed = None
         return Frame(data, self.channels, self.rate, self.depth, triggered, index, start,
                      self.settings, self.volts_cal.gains(self.settings.ranges))
 

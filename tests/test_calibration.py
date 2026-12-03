@@ -282,3 +282,123 @@ def test_gain_match_damaged_file_raises(tmp_path, change):
 def test_default_gain_path(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert default_gain_path() == tmp_path / "hantek6254" / "gain-match.json"
+
+
+# Stage 150: one atomic save and one load policy for the three per-unit files.
+
+import json  # noqa: E402
+
+from hantek6254.device import calibration  # noqa: E402
+from hantek6254.device.calibration import (  # noqa: E402
+    ZERO_TRIM_LIMIT,
+    CalibrationFileError,
+    VoltsCal,
+)
+
+
+def unit_files():
+    trim = ZeroTrim(device="DSO X")
+    trim.set(0, 1.0, 1, 40)
+    cal = VoltsCal(device="DSO X")
+    cal.set(0, 1.0, 1.04)
+    return {"zero": trim, "gain": match_example(), "volts": cal}
+
+
+KINDS = {"zero": "Zero trim", "gain": "Gain match", "volts": "Volts correction"}
+
+
+@pytest.mark.parametrize("name", ["zero", "gain", "volts"])
+def test_failed_save_keeps_the_old_file(tmp_path, monkeypatch, name):
+    data = unit_files()[name]
+    path = tmp_path / f"{name}.json"
+    data.save(path)
+    old = path.read_bytes()
+    data.device = "DSO Y"
+
+    def fail(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(calibration.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        data.save(path)
+    assert path.read_bytes() == old
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+@pytest.mark.parametrize("name", ["zero", "gain", "volts"])
+def test_save_replaces_the_file(tmp_path, name):
+    data = unit_files()[name]
+    path = tmp_path / "sub" / f"{name}.json"
+    path.parent.mkdir()
+    path.write_text("old", encoding="utf-8")
+    data.save(path)
+    assert path.read_text(encoding="utf-8") == data.to_json()
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+    assert len(type(data).load(path, "DSO X")) == len(data)
+
+
+@pytest.mark.parametrize("text", ["[]", "null", '"x"', "7"])
+@pytest.mark.parametrize("name", ["zero", "gain", "volts"])
+def test_file_that_is_not_an_object_raises(tmp_path, name, text):
+    path = tmp_path / f"{name}.json"
+    path.write_text(text, encoding="utf-8")
+    cls = type(unit_files()[name])
+    with pytest.raises(CalibrationFileError, match=f"{KINDS[name]} file .* is damaged") as info:
+        cls.load(path, "DSO X")
+    assert info.value.path == path and isinstance(info.value, CalibrationError)
+
+
+@pytest.mark.parametrize("name", ["zero", "gain", "volts"])
+def test_missing_file_or_other_device_gives_an_empty_object(tmp_path, name):
+    data = unit_files()[name]
+    cls = type(data)
+    path = tmp_path / f"{name}.json"
+    empty = cls.load(path, "DSO X")
+    assert len(empty) == 0 and empty.device == "DSO X"
+    data.save(path)
+    other = cls.load(path, "DSO Y")
+    assert len(other) == 0 and other.device == "DSO Y"
+
+
+def bad_channel(name, ch):
+    data = json.loads(unit_files()[name].to_json())
+    if name == "zero":
+        data["steps"][0][0] = ch
+    elif name == "gain":
+        data["fullscale"][0][0] = ch
+    else:
+        data["gain"][0][0] = ch
+    return json.dumps(data)
+
+
+@pytest.mark.parametrize("ch", [1.0, True, 0.0, False, -1, 4, "1"])
+@pytest.mark.parametrize("name", ["zero", "gain", "volts"])
+def test_channel_must_be_an_int_from_0_to_3(tmp_path, name, ch):
+    path = tmp_path / f"{name}.json"
+    path.write_text(bad_channel(name, ch), encoding="utf-8")
+    with pytest.raises(CalibrationFileError):
+        type(unit_files()[name]).load(path, "DSO X")
+
+
+@pytest.mark.parametrize("ch", [1.0, True])
+def test_gain_match_input_channel_must_be_an_int(tmp_path, ch):
+    data = json.loads(match_example().to_json())
+    data["inputs"] = [[ch, 0, 0, 0]]
+    path = tmp_path / "g.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(CalibrationFileError, match="input entry"):
+        GainMatch.load(path, "DSO X")
+
+
+@pytest.mark.parametrize("step, ok", [(ZERO_TRIM_LIMIT, True), (-ZERO_TRIM_LIMIT, True),
+                                      (ZERO_TRIM_LIMIT + 1, False),
+                                      (-ZERO_TRIM_LIMIT - 1, False)])
+def test_zero_trim_step_limit(tmp_path, step, ok):
+    path = tmp_path / "zero-trim.json"
+    path.write_text(json.dumps({"version": 1, "device": "DSO X", "steps": [[2, 0, 1, step]]}),
+                    encoding="utf-8")
+    if ok:
+        assert ZeroTrim.load(path, "DSO X").get(2, 0.002, 1) == step
+    else:
+        with pytest.raises(CalibrationFileError, match="Zero trim entry"):
+            ZeroTrim.load(path, "DSO X")

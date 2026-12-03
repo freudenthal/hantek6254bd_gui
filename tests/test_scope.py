@@ -8,7 +8,7 @@ import struct
 
 import pytest
 
-from fake_usb import finder_for, scope_device
+from fake_usb import finder_for, scope_device, usb_error
 from hantek6254.device import CaptureError, Scope, Settings, SettingsError, Trigger
 from hantek6254.device.scope import start_address, trigger_index
 from hantek6254.device.timing import capture_window
@@ -739,3 +739,104 @@ def test_calibrate_gain_needs_a_signal():
     with pytest.raises(CaptureError, match="No input has a usable square wave"):
         scope.calibrate_gain()
     assert scope.gain_match is old
+
+
+# Stage 150: device-layer error paths.
+
+from hantek6254.device.calibration import FULL_SCALE_LIMIT, FULL_SCALE_STEP  # noqa: E402
+
+
+class Constant:
+    def __init__(self, value):
+        self.value = value
+
+    def mean(self):
+        return self.value
+
+
+def test_match_fullscale_falls_back_to_the_nominal_slope():
+    # G-16: equal amplitudes at both codes give a zero slope; the fallback must not crash.
+    scope, dev, _ = opened()
+    scope._phase_amplitudes = lambda *args, **kwargs: Constant(50.0)
+    match = GainMatch(DEVICE_ID)
+    per_code = scope._match_fullscale(match, 0, 7, 1, 1e9, 0.5, 128, 50.0 * 1.01)
+    assert per_code == FULL_SCALE_STEP
+    code = match.fullscale[(0, 7, 1)]
+    assert FULL_SCALE_LIMIT[0] <= code <= FULL_SCALE_LIMIT[1]
+    assert code == round(FULL_SCALE[1] - 0.01 / FULL_SCALE_STEP)
+
+
+def test_validate_refuses_a_rate_too_low_for_the_window():
+    scope, dev, _ = opened()
+    n = len(dev.log)
+    with pytest.raises(SettingsError, match="too low for depth 4096"):
+        scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 10, 4096, (0, 1, 2, 3)))
+    assert writes(dev, n) == []
+    # 100 Sa/s is above the limit (about 89 Sa/s at depth 4096).
+    assert Scope.validate(Settings((1.0,) * 4, ("DC",) * 4, 100, 4096, (0, 1, 2, 3)))
+
+
+def fail_first_relay_write(dev):
+    """Make the first relay write (8, 0, relay bytes, 1, 0) raise once. An ADC SPI write also
+    starts with 8, 0, but its byte 2 is 0."""
+    real = dev.write
+    failed = []
+
+    def write(endpoint, data, timeout=None):
+        data = bytes(data)
+        if (not failed and len(data) == 8 and data[:2] == b"\x08\x00" and data[2]
+                and data[6:] == b"\x01\x00"):
+            failed.append(data)
+            dev.log.append(("write", endpoint, data))
+            raise usb_error(-1)
+        return real(endpoint, data, timeout)
+
+    dev.write = write
+    return failed
+
+
+def test_apply_after_a_write_error_sends_all_again():
+    from hantek6254.device.scope import gain_register
+    from hantek6254.usb import TransportError
+
+    scope, dev, _ = opened()
+    scope.apply(Settings((1.0,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3)))
+    failed = fail_first_relay_write(dev)
+    changed = Settings((0.5,) * 4, ("DC",) * 4, 1e6, 4096, (0, 1, 2, 3))
+    with pytest.raises(TransportError):
+        scope.apply(changed)
+    assert failed and scope.settings is None
+    n = len(dev.log)
+    scope.apply(changed)
+    out = writes(dev, n)
+    registers = [w[5] for w in out if len(w) == 8 and w[:3] == b"\x08\x00\x00"]
+    assert 0x3A in registers and 0x3B in registers
+    assert failed[0] in out
+    assert spi_adc(*gain_register(changed.ranges, (0, 1, 2, 3), 4)) in out
+    assert scope.settings == changed
+
+
+def test_poll_short_status_reply_raises():
+    scope, dev, _ = armed()
+    dev.bulk_replies.append(b"")
+    with pytest.raises(CaptureError, match="Short status reply: 0 bytes"):
+        scope.poll()
+    assert scope._armed is None
+
+
+def test_poll_short_address_reply_raises():
+    scope, dev, _ = armed()
+    dev.bulk_replies.extend([b"\x03", b"\x00\x90"])
+    with pytest.raises(CaptureError, match="Short address reply: 2 bytes"):
+        scope.poll()
+    assert scope._armed is None
+
+
+def test_poll_error_after_ready_leaves_capture_not_armed():
+    scope, dev, _ = armed()
+    dev.bulk_replies.append(b"\x00")
+    assert scope.poll() is None and scope._armed is not None
+    dev.bulk_replies.extend([b"\x03", struct.pack("<HHB", 0x9000, 0xB000, 5), bytes(100)])
+    with pytest.raises(CaptureError, match="Incomplete record"):
+        scope.poll()
+    assert scope._armed is None

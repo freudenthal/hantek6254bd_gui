@@ -1,15 +1,27 @@
-"""Factory calibration table of the Hantek 6254BD.
+"""Calibration data of the Hantek 6254BD.
 
-The table is 577 little-endian uint16 words. Word 576 is the signature 0xFBCF. Words 0 to 575
+This module holds six kinds of calibration data:
+
+1. The factory table (EEPROM, read only): the DAC offset that puts 0 V at code 128.
+2. The amplitude table (EEPROM 0x1B00, read only, stage 105): the cmd 0x1E gains.
+3. The gain match (stage 106, 107): full scale and fine gain codes of the HMCAD1511.
+4. The zero trim (stage 105): DAC steps to add to the factory offset.
+5. The volts correction (stage 135): true volts / nominal volts by channel and range.
+6. The generator trim (stage 140): offset, amplitude and frequency gains of Gen Out.
+
+Items 3-6 belong to one unit. The user measures them, and they are in three files in
+%LOCALAPPDATA%\\hantek6254: `gain-match.json` (3), `zero-trim.json` (4), and `volts-cal.json`
+(5 and 6). The three classes save with one atomic write and load with one policy (stage 150):
+a missing file or a file of another scope gives an empty object; a damaged file raises
+CalibrationFileError.
+
+The factory table is 577 little-endian uint16 words. Word 576 is the signature 0xFBCF. Words 0 to 575
 are 4 channels x 12 volts-per-division blocks x 12 words. Only the blocks at word 60 (ranges up
 to 0.1 V/div), 96 (up to 1 V/div), and 132 (above 1 V/div) are used. In a block, words 0-1, 2-3,
 and 4-5 are a pair for 1, 2, and 4 ADC inputs. The midpoint of a pair is the DAC offset that
 puts 0 V at code 128. The table holds no gain correction.
 
 Layout from hantek6254bd-mac and libhantek6xx4 (see THIRD_PARTY_NOTICES.md).
-
-Stage 105 adds the amplitude table (EEPROM 0x1B00) and a zero trim that the user measures with
-the inputs open.
 """
 
 from __future__ import annotations
@@ -18,6 +30,7 @@ import json
 import math
 import os
 import struct
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +47,71 @@ UNSET = 0xFFFF
 
 class CalibrationError(ValueError):
     """The calibration table is not valid."""
+
+
+class CalibrationFileError(CalibrationError):
+    """A calibration file of the user is damaged. `path` is the file."""
+
+    def __init__(self, message: str, path: Path):
+        super().__init__(message)
+        self.path = path
+
+
+def _is_channel(ch) -> bool:
+    """True for a channel field of a calibration file: an int from 0 to 3 (not 1.0 or true)."""
+    return type(ch) is int and 0 <= ch <= 3
+
+
+def _json_object(text: str) -> dict:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise CalibrationError(f"The file holds a JSON {type(data).__name__}, not an object.")
+    return data
+
+
+def _atomic_write(path, text: str) -> None:
+    """Write `text` to a temporary file in the same folder, then replace `path`. A failure
+    leaves the old file as it was and no temporary file (the pattern of Record.save())."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(text)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+class _UnitFile:
+    """Save and load policy of the per-unit calibration files (stage 150)."""
+
+    KIND = ""
+    """Name in the error message, for example "Zero trim"."""
+    device: str
+
+    def to_json(self) -> str:
+        raise NotImplementedError
+
+    @classmethod
+    def from_json(cls, text: str):
+        raise NotImplementedError
+
+    def save(self, path) -> None:
+        _atomic_write(path, self.to_json())
+
+    @classmethod
+    def load(cls, path, device: str):
+        """Load the data of `device`. A missing file or a file of another scope gives an empty
+        object. A damaged file raises CalibrationFileError."""
+        path = Path(path)
+        if not path.is_file():
+            return cls(device=device)
+        try:
+            data = cls.from_json(path.read_text(encoding="utf-8"))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CalibrationFileError(f"{cls.KIND} file {path} is damaged: {exc}", path) from exc
+        return data if data.device == device else cls(device=device)
 
 
 def block_start(volts_per_div: float) -> int:
@@ -246,9 +324,11 @@ def branch_errors(adc_inputs: int, deviation) -> list[float]:
     return errors
 
 
-class GainMatch:
+class GainMatch(_UnitFile):
     """Measured gain corrections for 1 and 2 ADC inputs (stage 106) and 4 ADC inputs (stage
     107)."""
+
+    KIND = "Gain match"
 
     def __init__(self, device: str = ""):
         self.device = device
@@ -352,13 +432,13 @@ class GainMatch:
 
     @classmethod
     def from_json(cls, text: str) -> "GainMatch":
-        data = json.loads(text)
+        data = _json_object(text)
         if data.get("version") not in GAIN_MATCH_VERSIONS:
             raise CalibrationError(f"Gain match version {data.get('version')!r} is not known.")
         match = cls(str(data.get("device", "")))
 
         def key(ch, group, n):
-            if ch not in range(4) or group not in GAIN_GROUPS or n not in (1, 2):
+            if not _is_channel(ch) or group not in GAIN_GROUPS or n not in (1, 2):
                 raise CalibrationError(f"Gain match key {[ch, group, n]!r} is not valid.")
             return (ch, group, n)
 
@@ -368,7 +448,7 @@ class GainMatch:
                 raise CalibrationError(f"Gain match branch entry {n!r} is not valid.")
             match.branch[int(n)] = [int(c) for c in codes]
         for ch, k, even, odd in data.get("inputs", []):
-            if ch not in range(4) or k not in range(ch + 1) or not all(
+            if not _is_channel(ch) or k not in range(ch + 1) or not all(
                     FINE_GAIN_LIMIT[0] <= int(c) <= FINE_GAIN_LIMIT[1] for c in (even, odd)):
                 raise CalibrationError(f"Gain match input entry {[ch, k, even, odd]!r} is not "
                                        "valid.")
@@ -387,24 +467,6 @@ class GainMatch:
                                    "valid.")
         return match
 
-    def save(self, path) -> None:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
-
-    @classmethod
-    def load(cls, path, device: str) -> "GainMatch":
-        """Load the match of `device`. A missing file or a file of another scope gives an empty
-        match. A damaged file raises CalibrationError."""
-        path = Path(path)
-        if not path.is_file():
-            return cls(device)
-        try:
-            match = cls.from_json(path.read_text(encoding="utf-8"))
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise CalibrationError(f"Gain match file {path} is damaged: {exc}") from exc
-        return match if match.device == device else cls(device)
-
 
 def default_gain_path() -> Path:
     return default_trim_path().with_name("gain-match.json")
@@ -415,10 +477,14 @@ def default_gain_path() -> Path:
 # channel, range, and clock multiplier, measured on the scope with the inputs open.
 
 ZERO_TRIM_VERSION = 1
+ZERO_TRIM_LIMIT = 0x4000
+"""Largest |DAC steps| of a zero trim entry in a file (measured: -123 to -49)."""
 
 
-class ZeroTrim:
+class ZeroTrim(_UnitFile):
     """DAC steps to add to the calibration midpoint, by (channel, range index, multiplier)."""
+
+    KIND = "Zero trim"
 
     def __init__(self, steps: dict | None = None, device: str = ""):
         self.steps: dict[tuple[int, int, int], int] = dict(steps or {})
@@ -442,33 +508,16 @@ class ZeroTrim:
 
     @classmethod
     def from_json(cls, text: str) -> "ZeroTrim":
-        data = json.loads(text)
+        data = _json_object(text)
         if data.get("version") != ZERO_TRIM_VERSION:
             raise CalibrationError(f"Zero trim version {data.get('version')!r} is not known.")
         steps = {}
         for ch, r, m, s in data["steps"]:
-            if ch not in range(4) or r not in range(len(RANGES)) or m not in (1, 2, 4, 8):
+            if (not _is_channel(ch) or r not in range(len(RANGES)) or m not in (1, 2, 4, 8)
+                    or abs(int(s)) > ZERO_TRIM_LIMIT):
                 raise CalibrationError(f"Zero trim entry {[ch, r, m, s]!r} is not valid.")
             steps[(ch, r, m)] = int(s)
         return cls(steps, str(data.get("device", "")))
-
-    def save(self, path) -> None:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
-
-    @classmethod
-    def load(cls, path, device: str) -> "ZeroTrim":
-        """Load the trim of `device`. A missing file or a file of another scope gives an empty
-        trim. A damaged file raises CalibrationError."""
-        path = Path(path)
-        if not path.is_file():
-            return cls(device=device)
-        try:
-            trim = cls.from_json(path.read_text(encoding="utf-8"))
-        except (ValueError, KeyError, TypeError) as exc:
-            raise CalibrationError(f"Zero trim file {path} is damaged: {exc}") from exc
-        return trim if trim.device == device else cls(device=device)
 
 
 def default_trim_path() -> Path:
@@ -541,9 +590,11 @@ class GeneratorTrim:
         return cls(**{k: float(v) for k, v in data.items()})
 
 
-class VoltsCal:
+class VoltsCal(_UnitFile):
     """Volts factor (true volts / nominal volts) by (channel, range index). Factor 1 for a
     range with no entry. Optional generator trim (stage 140)."""
+
+    KIND = "Volts correction"
 
     def __init__(self, factors: dict | None = None, device: str = "", reference: str = "",
                  generator: GeneratorTrim | None = None):
@@ -580,13 +631,13 @@ class VoltsCal:
 
     @classmethod
     def from_json(cls, text: str) -> "VoltsCal":
-        data = json.loads(text)
+        data = _json_object(text)
         if data.get("version") != VOLTS_CAL_VERSION:
             raise CalibrationError(f"Volts correction version {data.get('version')!r} is not "
                                    "known.")
         factors = {}
         for ch, r, f in data["gain"]:
-            if (type(ch) is not int or ch not in range(4) or type(r) is not int
+            if (not _is_channel(ch) or type(r) is not int
                     or r not in range(len(RANGES))
                     or not VOLTS_FACTOR_LIMIT[0] <= float(f) <= VOLTS_FACTOR_LIMIT[1]):
                 raise CalibrationError(f"Volts correction entry {[ch, r, f]!r} is not valid.")
@@ -596,24 +647,6 @@ class VoltsCal:
             generator = GeneratorTrim.from_dict(data["generator"])
         return cls(factors, str(data.get("device", "")), str(data.get("reference", "")),
                    generator)
-
-    def save(self, path) -> None:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
-
-    @classmethod
-    def load(cls, path, device: str) -> "VoltsCal":
-        """Load the correction of `device`. A missing file or a file of another scope gives no
-        correction. A damaged file raises CalibrationError."""
-        path = Path(path)
-        if not path.is_file():
-            return cls(device=device)
-        try:
-            cal = cls.from_json(path.read_text(encoding="utf-8"))
-        except (ValueError, KeyError, TypeError) as exc:
-            raise CalibrationError(f"Volts correction file {path} is damaged: {exc}") from exc
-        return cal if cal.device == device else cls(device=device)
 
 
 def default_volts_path() -> Path:
