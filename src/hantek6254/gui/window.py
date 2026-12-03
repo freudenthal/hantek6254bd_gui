@@ -5,6 +5,7 @@ export)."""
 from __future__ import annotations
 
 import collections
+import dataclasses
 import datetime
 import logging
 import time
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 import pyqtgraph as pg
-from PyQt6.QtCore import QMetaObject, QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QByteArray, QMetaObject, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QKeySequence, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox,
@@ -32,6 +33,9 @@ from .controls import (
 )
 from .cursors import Cursors
 from .generator_panel import GeneratorPanel
+from .state import WindowState
+from .state import load as load_state
+from .state import save as save_state
 from .view import axis_label, view_limits, view_ticks, window_range
 from .worker import RUNNING, SINGLE, STOPPED, AcquisitionWorker, CalStatus
 
@@ -131,9 +135,22 @@ class MainWindow(QMainWindow):
                  settings: Settings = DEFAULT_SETTINGS, trigger: Trigger = DEFAULT_TRIGGER,
                  probes=(1.0, 1.0, 1.0, 1.0), device_name: str = "Simulated device",
                  timebase: float = DEFAULT_TIMEBASE, level: float = DEFAULT_LEVEL,
-                 retry_ms: int = 2000):
+                 retry_ms: int = 2000, state_path=None):
         super().__init__()
-        self.controls = ControlPanel(settings, timebase, trigger, level, probes)
+        # Stage 180: with a state path, the saved setup replaces the arguments. With no path
+        # (simulated device, instruments, tests) no file is read or written.
+        self.state_path = Path(state_path) if state_path is not None else None
+        saved, self._state_message = (load_state(self.state_path) if self.state_path
+                                      else (None, None))
+        position, offsets = 0.0, (0.0,) * 4
+        if saved is not None:
+            settings = Settings(saved.ranges, saved.coupling, DEFAULT_SETTINGS.rate, saved.depth,
+                                saved.channels)
+            trigger = Trigger(saved.source, saved.falling, DEFAULT_TRIGGER.level, saved.auto)
+            probes, timebase, level = saved.probes, saved.timebase, saved.level
+            position, offsets = saved.position, saved.offsets
+        self.controls = ControlPanel(settings, timebase, trigger, level, probes,
+                                     position=position, offsets=offsets)
         self.settings, self.trigger, self.probes = self.controls.values()
         self.frame_count = 0
         self.device_ready = False
@@ -141,6 +158,9 @@ class MainWindow(QMainWindow):
         self.capture: Capture | None = None
         self.replay_name: str | None = None
         self.folder = Path.home()
+        if saved is not None and Path(saved.folder).is_dir():
+            self.folder = Path(saved.folder)
+        self._saved = saved
         self._measured_at = -1.0
         self._frame_times: collections.deque[float] = collections.deque(maxlen=60)
         self._window: tuple[float, float] | None = None
@@ -150,6 +170,15 @@ class MainWindow(QMainWindow):
         self._log_repeats = 0
         self.setWindowTitle(f"Hantek 6254BD — {device_name}")
         self._build_ui()
+        if self.state_path is not None:
+            if saved is not None:
+                self.cursors.mode_box.setCurrentText(saved.cursor_mode)
+            if saved is None or not saved.geometry \
+                    or not self.restoreGeometry(QByteArray(saved.geometry)):
+                self.resize(1400, 760)
+        if self._state_message:
+            log.warning(self._state_message)
+            self.message_label.setText(self._state_message)
 
         self.thread = QThread(self)
         self.worker = AcquisitionWorker(device_factory, self.settings, self.trigger,
@@ -206,7 +235,8 @@ class MainWindow(QMainWindow):
         self.plot.addItem(pg.InfiniteLine(pos=0, angle=90, movable=False,
                                           pen=pg.mkPen("#888888", style=Qt.PenStyle.DashLine)))
         self.cursors = Cursors(self.plot)
-        self.generator = GeneratorPanel()
+        # The saved generator settings come back with the output off (decision §140).
+        self.generator = GeneratorPanel(self._saved.generator) if self._saved else GeneratorPanel()
 
         self.run_button = QPushButton("Run")
         self.stop_button = QPushButton("Stop")
@@ -533,7 +563,8 @@ class MainWindow(QMainWindow):
         if not self.replay_name:
             self.rate_label.setText(format_rate(rate))
             self.state_label.setText(STOPPED)
-            self.message_label.setText("")
+            if self.message_label.text() != self._state_message:
+                self.message_label.setText("")   # keep a window state file message
         self._update_buttons()
 
     def _on_closed(self, message: str) -> None:
@@ -603,7 +634,23 @@ class MainWindow(QMainWindow):
             self.thread.quit()
             self.thread.wait(SHUTDOWN_WAIT_MS)
 
+    def window_state(self) -> WindowState:
+        """The setup that the window shows, for the state file. Generator output off."""
+        c = self.controls
+        return WindowState(tuple(c.enabled), tuple(c.ranges), tuple(c.coupling),
+                           tuple(float(p) for p in c.probes), tuple(c.offsets), c.position,
+                           c.timebase, c.depth, c.source, c.falling, c.level_volts, c.auto,
+                           dataclasses.replace(self.generator.settings(), enabled=False),
+                           self.cursors.mode_box.currentText(), str(self.folder),
+                           bytes(self.saveGeometry()))
+
     def closeEvent(self, event) -> None:  # noqa: N802  (Qt name)
+        if self.state_path is not None:
+            # closeEvent must not raise: the error hook would show a box at each close.
+            try:
+                save_state(self.window_state(), self.state_path)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Window state not saved to %s: %s", self.state_path, exc)
         self.shutdown()
         self._log_flush()
         super().closeEvent(event)

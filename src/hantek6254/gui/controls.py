@@ -99,7 +99,8 @@ class ControlPanel(QWidget):
 
     def __init__(self, settings: Settings, timebase: float = DEFAULT_TIMEBASE,
                  trigger: Trigger = Trigger(), level_volts: float = 1.0,
-                 probes=(1.0, 1.0, 1.0, 1.0), parent=None):
+                 probes=(1.0, 1.0, 1.0, 1.0), parent=None, *, position: float = 0.0,
+                 offsets=(0.0,) * 4):
         super().__init__(parent)
         self._updating = False
         self.enabled = [ch in settings.channels for ch in range(4)]
@@ -108,9 +109,9 @@ class ControlPanel(QWidget):
         self.probes = list(probes)
         self.timebase = timebase
         self.depth = settings.depth
-        self.position = 0.0
+        self.position = float(position)
         """Horizontal position in divisions: the time at the screen centre."""
-        self.offsets = [0.0] * 4
+        self.offsets = [float(v) for v in offsets]
         """Vertical position of each channel in divisions."""
         self.source = trigger.source
         self.falling = trigger.falling

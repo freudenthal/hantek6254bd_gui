@@ -22,6 +22,7 @@ from ..device.calibration import (
 from ..device.scope import Scope
 from ..usb.transport import TransportError
 from . import launcher
+from .state import default_state_path
 from .window import MainWindow
 
 
@@ -106,13 +107,16 @@ def main(argv: list[str] | None = None) -> int:
     app.setWindowIcon(launcher.app_icon())
     pg.setConfigOptions(antialias=True)
     if args.simulated:
+        # No window state file for the simulated device (stage 180).
         window = MainWindow(device_factory=SimulatedScope, device_name="Simulated device")
+        window.resize(1400, 760)
     else:
-        window = MainWindow(device_factory=scope_factory(), device_name="USB")
+        # The window loads its saved state (and size) and saves it at close (stage 180).
+        window = MainWindow(device_factory=scope_factory(), device_name="USB",
+                            state_path=default_state_path())
     # Qt deletes the window when it closes. A Python garbage collection later can delete the
     # plot parts in a bad order (pyqtgraph legend error).
     window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-    window.resize(1400, 760)
     launcher.on_error = window.request_stop.emit
     try:
         window.show()
