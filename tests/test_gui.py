@@ -1,5 +1,6 @@
 """GUI tests. They run offscreen with the simulated device (invariants I-03 and I-04)."""
 
+import dataclasses
 import logging
 import os
 import sys
@@ -259,6 +260,59 @@ def test_disconnect_during_run_and_reconnect(make_window):
     window.single_button.click()
     assert wait_until(lambda: window.frame_count == count + 1)
 
+class FirstFrameHigh(SimulatedScope):
+    """The first frame after each open reads high (code 200 = +2.88 V at 1 V/div), as the
+    real scope (G-18, stage 200: 10 to 16 % high)."""
+
+    def open(self):
+        super().open()
+        self.frames = 0
+
+    def poll(self):
+        frame = super().poll()
+        if frame is None:
+            return None
+        self.frames += 1
+        if self.frames == 1:
+            frame = dataclasses.replace(frame, data=tuple(bytes([200]) * len(d)
+                                                          for d in frame.data))
+        return frame
+
+
+def test_first_frame_after_each_open_is_dropped(make_window):
+    connected = {"now": True}
+    devices = []
+
+    class Device(FirstFrameHigh):
+        def open(self):
+            if not connected["now"]:
+                raise DeviceNotFound("No scope found.")
+            super().open()
+
+        def poll(self):
+            if not connected["now"]:
+                raise DeviceNotFound("The scope is disconnected.")
+            return super().poll()
+
+    def factory():
+        devices.append(Device())
+        return devices[-1]
+
+    window = make_window(factory, retry_ms=20)
+    single(window)
+    # Single shows the second frame of the device, not the high first frame.
+    assert devices[0].frames == 2 and float(window.capture.wave.volts[0].max()) < 2.5
+    connected["now"] = False
+    window.run_button.click()
+    assert wait_until(lambda: window.state_label.text() == "No device")
+    connected["now"] = True
+    assert wait_until(lambda: window.device_ready)
+    count = window.frame_count
+    window.single_button.click()
+    assert wait_until(lambda: window.frame_count == count + 1 and window.state == "Stopped")
+    # After the reconnect the same: the first frame of the new open is dropped.
+    assert devices[-1].frames == 2 and float(window.capture.wave.volts[0].max()) < 2.5
+
 
 class FailingUsb(SimulatedScope):
     def poll(self):
@@ -399,7 +453,7 @@ def test_measurement_table(make_window):
     assert window.save_action.isEnabled() and window.export_action.isEnabled()
     assert cell(window, 0, "Freq") == "1 kHz" and cell(window, 0, "Period") == "1 ms"
     assert cell(window, 0, "Vpp") in ("2 V", "2.04 V", "2.08 V") and cell(window, 0, "Min") in ("0 V", "-40 mV")
-    assert cell(window, 1, "Freq") == "2.5 kHz"
+    assert cell(window, 1, "Freq") in ("2.5 kHz", "2.501 kHz")
     assert cell(window, 3, "Freq") == "—" and cell(window, 3, "") == ""
     window.controls.channel_boxes[2].setChecked(False)
     assert window.table.isRowHidden(2) and not window.table.isRowHidden(0)

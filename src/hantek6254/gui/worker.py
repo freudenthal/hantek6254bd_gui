@@ -18,6 +18,11 @@ reconnect) and switches the output off at shut-down.
 Calibration status (stage 170): after a successful open, `opened` carries the rate and a
 `CalStatus` of the device: which per-unit files are in use. `cal_status()` reads attributes
 only (getattr: the simulated device has none), in the worker thread, with no USB I/O.
+
+First frame (stage 200, G-18): the first frame after each open (also after a reconnect) is
+not used. On the real scope it reads 10 to 16 % more peak-to-peak than the next frame
+(`capturecheck --first`). `_tick()` drops it and arms again; `open_device()` does not capture
+(a Normal trigger with no edge would make the open fail).
 """
 
 from __future__ import annotations
@@ -121,6 +126,8 @@ class AcquisitionWorker(QObject):
         self._pending = None
         self._last_frame = -math.inf
         self._ended = False
+        self._drop_first = False
+        """The next frame that poll() gives is the first after an open: drop it (G-18)."""
 
     # Slots. They run in the worker thread.
 
@@ -153,6 +160,7 @@ class AcquisitionWorker(QObject):
         except Exception as exc:  # noqa: BLE001  (every device error goes to the GUI)
             self._fail_open(device, exc)
             return
+        self._drop_first = True
         self.opened.emit(rate, cal_status(device))
 
     @pyqtSlot(object, object, object)
@@ -285,6 +293,10 @@ class AcquisitionWorker(QObject):
                         raise CaptureError(f"No frame in {limit:.1f} s.")
                     return
                 self._armed = False
+                if self._drop_first:
+                    self._drop_first = False
+                    self._arm()
+                    return
                 self._pending = (frame, decode(frame, self.probes), self.probes)
                 if self.mode != SINGLE:
                     self._arm()  # the next capture runs while this frame waits and draws
