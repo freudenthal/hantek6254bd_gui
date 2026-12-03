@@ -306,7 +306,8 @@ class Scope:
     def set_generator(self, settings: gen.GeneratorSettings) -> None:
         """Set the generator output. Sends only what changed since the last call: the
         parameters (frequency, amplitude, offset), the wave table (wave or duty), and on/off.
-        The first call after open() sends all."""
+        The first call after open() sends all. With a generator trim in `volts_cal` (stage
+        140) the parameters are the trimmed values; `self.generator` keeps the set values."""
         settings.validate()
         old = self.generator
         commands: list[bytes] = []
@@ -321,7 +322,8 @@ class Scope:
                                                                  settings.amplitude,
                                                                  settings.offset,
                                                                  settings.wave):
-                commands.append(gen.cmd_parameters(settings, self.dds_scale))
+                commands.append(gen.cmd_parameters(settings, self.dds_scale,
+                                                   self.volts_cal.generator))
             if settings.wave_key() != self._wave_key:
                 commands += gen.cmd_download(gen.wave_points(*settings.wave_key()),
                                              self.fpga_version, self.dds_scale)

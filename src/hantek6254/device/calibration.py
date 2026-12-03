@@ -484,16 +484,75 @@ def default_trim_path() -> Path:
 VOLTS_CAL_VERSION = 1
 VOLTS_FACTOR_LIMIT = (0.85, 1.2)
 
+# Generator trim (stage 140). Against the FNIRSI meter (stage 130) the output was
+# 1.0695 x set + 11.3 mV (DC and offset), the amplitude 2.7-3.7 % low, the frequency +244 ppm
+# (G-12). Each gain is true / set; the scope sends the set value that gives the true value.
+
+GENERATOR_GAIN_LIMIT = (0.85, 1.2)
+GENERATOR_FREQUENCY_LIMIT = (0.999, 1.001)
+GENERATOR_ZERO_LIMIT = 0.1
+"""Volts: largest |offset_zero|."""
+
+
+@dataclass(frozen=True)
+class GeneratorTrim:
+    offset_gain: float = 1.0
+    """True / set of the offset (and the "dc" output)."""
+    offset_zero: float = 0.0
+    """Volts out at a set offset of 0."""
+    amplitude_gain: float = 1.0
+    frequency_gain: float = 1.0
+
+    def __post_init__(self) -> None:
+        values = (self.offset_gain, self.offset_zero, self.amplitude_gain, self.frequency_gain)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+            raise CalibrationError(f"Generator trim {values!r} is not valid.")
+        for name in ("offset_gain", "amplitude_gain"):
+            if not GENERATOR_GAIN_LIMIT[0] <= getattr(self, name) <= GENERATOR_GAIN_LIMIT[1]:
+                raise CalibrationError(f"Generator trim {name} {getattr(self, name)!r} is out "
+                                       f"of range {GENERATOR_GAIN_LIMIT}.")
+        if not GENERATOR_FREQUENCY_LIMIT[0] <= self.frequency_gain <= GENERATOR_FREQUENCY_LIMIT[1]:
+            raise CalibrationError(f"Generator trim frequency_gain {self.frequency_gain!r} is "
+                                   f"out of range {GENERATOR_FREQUENCY_LIMIT}.")
+        if abs(self.offset_zero) > GENERATOR_ZERO_LIMIT:
+            raise CalibrationError(f"Generator trim offset_zero {self.offset_zero!r} V is more "
+                                   f"than {GENERATOR_ZERO_LIMIT} V.")
+
+    def offset(self, volts: float) -> float:
+        """The set offset that gives `volts` at the output."""
+        return (volts - self.offset_zero) / self.offset_gain
+
+    def amplitude(self, volts: float) -> float:
+        return volts / self.amplitude_gain
+
+    def frequency(self, hertz: float) -> float:
+        return hertz / self.frequency_gain
+
+    def to_dict(self) -> dict:
+        return {"offset_gain": round(self.offset_gain, 6),
+                "offset_zero": round(self.offset_zero, 6),
+                "amplitude_gain": round(self.amplitude_gain, 6),
+                "frequency_gain": round(self.frequency_gain, 9)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "GeneratorTrim":
+        if not isinstance(data, dict) or set(data) != set(cls().to_dict()):
+            raise CalibrationError(f"Generator trim {data!r} is not valid.")
+        return cls(**{k: float(v) for k, v in data.items()})
+
 
 class VoltsCal:
     """Volts factor (true volts / nominal volts) by (channel, range index). Factor 1 for a
-    range with no entry."""
+    range with no entry. Optional generator trim (stage 140)."""
 
-    def __init__(self, factors: dict | None = None, device: str = "", reference: str = ""):
+    def __init__(self, factors: dict | None = None, device: str = "", reference: str = "",
+                 generator: GeneratorTrim | None = None):
         self.factors: dict[tuple[int, int], float] = dict(factors or {})
         self.device = device
         self.reference = reference
         """What the factors were measured against (text)."""
+        self.generator = generator
+        """Generator trim, or None (the set values go out as they are)."""
 
     def __len__(self) -> int:
         return len(self.factors)
@@ -513,8 +572,11 @@ class VoltsCal:
 
     def to_json(self) -> str:
         items = [[ch, r, round(f, 6)] for (ch, r), f in sorted(self.factors.items())]
-        return json.dumps({"version": VOLTS_CAL_VERSION, "device": self.device,
-                           "reference": self.reference, "gain": items}, indent=1)
+        data = {"version": VOLTS_CAL_VERSION, "device": self.device,
+                "reference": self.reference, "gain": items}
+        if self.generator is not None:
+            data["generator"] = self.generator.to_dict()
+        return json.dumps(data, indent=1)
 
     @classmethod
     def from_json(cls, text: str) -> "VoltsCal":
@@ -529,7 +591,11 @@ class VoltsCal:
                     or not VOLTS_FACTOR_LIMIT[0] <= float(f) <= VOLTS_FACTOR_LIMIT[1]):
                 raise CalibrationError(f"Volts correction entry {[ch, r, f]!r} is not valid.")
             factors[(ch, r)] = float(f)
-        return cls(factors, str(data.get("device", "")), str(data.get("reference", "")))
+        generator = None
+        if data.get("generator") is not None:
+            generator = GeneratorTrim.from_dict(data["generator"])
+        return cls(factors, str(data.get("device", "")), str(data.get("reference", "")),
+                   generator)
 
     def save(self, path) -> None:
         path = Path(path)

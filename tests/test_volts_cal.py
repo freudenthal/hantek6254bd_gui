@@ -12,8 +12,11 @@ from fake_usb import finder_for, scope_device
 from hantek6254.acquisition import SimulatedScope, decode
 from hantek6254.analysis import Record, RecordError
 from hantek6254.device import CaptureError, Scope, Settings, Trigger
+from hantek6254.device import GeneratorSettings
+from hantek6254.device import generator as gen
 from hantek6254.device.calibration import (
     CalibrationError,
+    GeneratorTrim,
     VoltsCal,
     default_trim_path,
     default_volts_path,
@@ -178,3 +181,97 @@ def test_bad_gains_raise(gains):
     data["gains"] = gains
     with pytest.raises(RecordError, match="gains"):
         Record.from_json(data)
+
+
+# Generator trim (stage 140)
+
+TRIM = GeneratorTrim(offset_gain=1.06954, offset_zero=0.011306, amplitude_gain=0.9679,
+                     frequency_gain=1.0002436)
+
+
+def test_trim_round_trip_and_file_without_trim(tmp_path):
+    path = cal_file(tmp_path)
+    assert VoltsCal.load(path, DEVICE_ID).generator is None
+    cal = VoltsCal.load(path, DEVICE_ID)
+    cal.generator = TRIM
+    cal.save(path)
+    data = json.loads(path.read_text())
+    assert data["version"] == 1 and data["generator"]["offset_zero"] == 0.011306
+    back = VoltsCal.load(path, DEVICE_ID)
+    assert back.generator == TRIM and back.factors == cal.factors
+
+
+@pytest.mark.parametrize("change", [
+    {"offset_gain": 0.84}, {"offset_gain": 1.21}, {"amplitude_gain": 0.8},
+    {"frequency_gain": 1.0011}, {"frequency_gain": 0.9989}, {"offset_zero": 0.11},
+    {"offset_zero": -0.2}, {"amplitude_gain": float("nan")}])
+def test_trim_limits(change):
+    with pytest.raises(CalibrationError):
+        GeneratorTrim(**{**TRIM.to_dict(), **change})
+
+
+@pytest.mark.parametrize("generator", [{"offset_gain": 1.0}, {**TRIM.to_dict(), "x": 1},
+                                       {**TRIM.to_dict(), "offset_gain": 2.0}, [1, 2]])
+def test_damaged_trim_in_file_raises(tmp_path, generator):
+    path = cal_file(tmp_path)
+    data = json.loads(path.read_text())
+    data["generator"] = generator
+    path.write_text(json.dumps(data))
+    with pytest.raises(CalibrationError):
+        VoltsCal.load(path, DEVICE_ID)
+
+
+def trimmed_scope(tmp_path, trim=TRIM):
+    cal = VoltsCal(device=DEVICE_ID, generator=trim)
+    path = tmp_path / "volts-cal.json"
+    cal.save(path)
+    scope, dev = make_scope(volts_cal_path=path)
+    scope.open()
+    return scope, dev
+
+
+def parameters(dev, start):
+    return [w for w in writes(dev, start) if w[0] == gen.CMD_PARAMETERS]
+
+
+def test_set_generator_sends_the_trimmed_words(tmp_path):
+    scope, dev = trimmed_scope(tmp_path)
+    scale = scope.dds_scale
+    sine = GeneratorSettings("sine", 1000.0, 1.0, 0.5, enabled=True)
+    start = len(dev.log)
+    scope.set_generator(sine)
+    (packet,) = parameters(dev, start)
+    assert packet[2:8] == gen.frequency_word(1000.0 / 1.0002436).to_bytes(6, "little")
+    assert packet[8:12] == gen.offset_word((0.5 - 0.011306) / 1.06954).to_bytes(4, "little")
+    assert packet[12:14] == gen.amplitude_word(1.0 / 0.9679, scale).to_bytes(2, "little")
+    assert packet != gen.cmd_parameters(sine, scale)
+    assert scope.generator == sine                      # the set values
+    dc = GeneratorSettings("dc", 1000.0, 1.0, -1.5, enabled=True)
+    start = len(dev.log)
+    scope.set_generator(dc)
+    (packet,) = parameters(dev, start)
+    assert packet[8:12] == gen.offset_word((-1.5 - 0.011306) / 1.06954).to_bytes(4, "little")
+    assert packet[12:14] == b"\x00\x00"
+
+
+def test_no_trim_sends_the_same_bytes_as_before(tmp_path):
+    scope, dev = trimmed_scope(tmp_path, trim=None)
+    sine = GeneratorSettings("sine", 1000.0, 1.0, 0.5, enabled=True)
+    start = len(dev.log)
+    scope.set_generator(sine)
+    assert parameters(dev, start) == [gen.cmd_parameters(sine, scope.dds_scale)]
+    assert gen.cmd_parameters(sine, scope.dds_scale, None) == gen.cmd_parameters(
+        sine, scope.dds_scale)
+
+
+def test_trimmed_amplitude_of_3_5_v_stays_in_the_word_range(tmp_path):
+    scope, dev = trimmed_scope(tmp_path)
+    full = GeneratorSettings("sine", 1000.0, 3.5, 0.0, enabled=True)
+    start = len(dev.log)
+    scope.set_generator(full)
+    (packet,) = parameters(dev, start)
+    word = struct.unpack_from("<H", packet, 12)[0]
+    assert word == int((3616 << 11) * scope.dds_scale / 3500) and word <= 2048
+    assert word > gen.amplitude_word(3.5 / 0.9679, scope.dds_scale)   # DLL clamp: 3500 mV
+    assert gen.amplitude_word(5.0, 1.0, trimmed=True) == gen.AMPLITUDE_WORD_MAX == 2048
+    assert gen.amplitude_word(-0.1, 1.0, trimmed=True) == 0
