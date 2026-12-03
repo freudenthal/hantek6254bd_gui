@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication
 from ..acquisition.simulated import SimulatedScope
 from ..device.calibration import (
     CalibrationError,
+    CalibrationFileError,
     GainMatch,
     default_gain_path,
     default_trim_path,
@@ -40,7 +41,7 @@ def zero_calibration(path=None, factory=None, out=print) -> int:
     try:
         with factory() as scope:
             trim = scope.calibrate_zero(out)
-    except TransportError as exc:
+    except (TransportError, CalibrationFileError) as exc:
         out(f"Zero calibration failed: {exc}")
         return 1
     trim.save(path)
@@ -60,7 +61,7 @@ def gain_calibration(path=None, factory=None, out=print) -> int:
     try:
         with factory() as scope:
             match = scope.calibrate_gain(out)
-    except TransportError as exc:
+    except (TransportError, CalibrationFileError) as exc:
         out(f"Gain match failed: {exc}")
         return 1
     try:

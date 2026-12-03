@@ -17,6 +17,17 @@ from hantek6254.gui.window import COLUMNS, MainWindow  # noqa: E402
 from hantek6254.usb import DeviceNotFound, TransportError  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_real_usb(monkeypatch):
+    """I-03 guard: a Transport made without a finder reads usb.core.find at that time."""
+    import usb.core
+
+    def guard(*args, **kwargs):
+        raise AssertionError("I-03: real USB access in a test")
+
+    monkeypatch.setattr(usb.core, "find", guard)
+
+
 @pytest.fixture(scope="module")
 def qapp():
     return QApplication.instance() or QApplication([])
@@ -568,3 +579,136 @@ def test_gain_calibration_command_merges(tmp_path):
 
     assert gain_calibration(tmp_path / "x.json", factory=failing, out=lines.append) == 1
     assert not (tmp_path / "x.json").exists()
+
+
+# Stage 160: a permanent error at open stops the retry loop.
+
+def fake_usb_scope(**paths):
+    """A real Scope on the fake USB device (no real USB)."""
+    from fake_usb import finder_for, scope_device
+    from hantek6254.device import Scope
+    from hantek6254.usb import Transport
+
+    def no_sleep(seconds):
+        pass
+
+    transport = Transport(backend=object(), finder=finder_for(scope_device()), sleep=no_sleep)
+    return Scope(transport, sleep=no_sleep, **paths)
+
+
+def settle(seconds=0.2):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.002)
+
+
+def test_damaged_volts_file_reports_once_and_does_not_retry(make_window, tmp_path,
+                                                             monkeypatch):
+    from hantek6254.device.calibration import default_volts_path
+    from hantek6254.gui.app import scope_factory
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    path = default_volts_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("{", encoding="utf-8")
+    keywords = scope_factory().keywords
+    calls = []
+
+    def factory():
+        calls.append(1)
+        return fake_usb_scope(**keywords)
+
+    window = make_window(factory, retry_ms=20)
+    assert wait_until(lambda: window.message_label.text().startswith("Error:"))
+    settle()
+    text = window.message_label.text()
+    assert len(calls) == 1
+    assert str(path) in text and "Delete" in text and "Trying again" not in text
+    assert window.state_label.text() == "No device"
+    assert buttons(window) == (False, False, False)
+
+
+class BrokenOpen(SimulatedScope):
+    def open(self):
+        raise RuntimeError("open went wrong")
+
+
+def test_other_error_at_open_fails_without_retry(make_window):
+    devices = []
+
+    def factory():
+        devices.append(BrokenOpen())
+        return devices[-1]
+
+    window = make_window(factory, retry_ms=20)
+    assert wait_until(lambda: window.message_label.text().startswith("Error:"))
+    settle()
+    assert len(devices) == 1
+    assert window.message_label.text() == "Error: RuntimeError: open went wrong"
+    assert window.state_label.text() == "No device"
+    assert buttons(window) == (False, False, False)
+
+
+def damaged(path):
+    path.write_text("{", encoding="utf-8")
+    return path
+
+
+def test_zero_calibration_with_damaged_gain_match_fails(tmp_path):
+    from hantek6254.gui.app import zero_calibration
+
+    bad = damaged(tmp_path / "gain-match.json")
+    out = tmp_path / "zero-trim.json"
+    lines = []
+    code = zero_calibration(out, factory=lambda: fake_usb_scope(gain_match_path=bad),
+                            out=lines.append)
+    assert code == 1 and not out.exists()
+    assert lines[-1].startswith("Zero calibration failed:") and str(bad) in lines[-1]
+
+
+def test_gain_calibration_with_damaged_zero_trim_fails(tmp_path):
+    from hantek6254.gui.app import gain_calibration
+
+    bad = damaged(tmp_path / "zero-trim.json")
+    out = tmp_path / "gain-match.json"
+    lines = []
+    code = gain_calibration(out, factory=lambda: fake_usb_scope(zero_trim_path=bad),
+                            out=lines.append)
+    assert code == 1 and not out.exists()
+    assert lines[-1].startswith("Gain match failed:") and str(bad) in lines[-1]
+
+
+def test_app_main_uses_the_scope_factory(qapp, monkeypatch, tmp_path):
+    from hantek6254.device import Scope
+    from hantek6254.device.calibration import (default_gain_path, default_trim_path,
+                                               default_volts_path)
+    from hantek6254.gui import app
+
+    windows = []
+
+    class FakeWindow:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            windows.append(self)
+
+        def resize(self, *size):
+            pass
+
+        def setAttribute(self, *args):
+            pass
+
+        def show(self):
+            pass
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(app, "MainWindow", FakeWindow)
+    monkeypatch.setattr(QApplication, "exec", lambda self: 0)
+    assert app.main([]) == 0
+    factory = windows[0].kwargs["device_factory"]
+    assert windows[0].kwargs["device_name"] == "USB"
+    assert factory.func is Scope
+    assert factory.keywords == {"zero_trim_path": default_trim_path(),
+                                "gain_match_path": default_gain_path(),
+                                "volts_cal_path": default_volts_path()}
+    assert default_volts_path().parent == tmp_path / "hantek6254"

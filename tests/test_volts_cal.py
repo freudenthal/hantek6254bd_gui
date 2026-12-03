@@ -11,18 +11,19 @@ import pytest
 from fake_usb import finder_for, scope_device
 from hantek6254.acquisition import SimulatedScope, decode
 from hantek6254.analysis import Record, RecordError
-from hantek6254.device import CaptureError, Scope, Settings, Trigger
+from hantek6254.device import Scope, Settings, Trigger
 from hantek6254.device import GeneratorSettings
 from hantek6254.device import generator as gen
 from hantek6254.device.calibration import (
     CalibrationError,
+    CalibrationFileError,
     GeneratorTrim,
     VoltsCal,
     default_trim_path,
     default_volts_path,
 )
 from hantek6254.device.scope import Frame
-from hantek6254.usb import Transport
+from hantek6254.usb import Transport, TransportError
 
 DEVICE_ID = "DSO 6000 V1.00"   # the id string of the fake scope
 
@@ -104,8 +105,10 @@ def test_damaged_file_stops_open(tmp_path):
     path = tmp_path / "volts-cal.json"
     path.write_text("{}")
     scope, _ = make_scope(volts_cal_path=path)
-    with pytest.raises(CaptureError, match="Volts correction"):
+    with pytest.raises(CalibrationFileError, match="Volts correction") as info:
         scope.open()
+    assert not isinstance(info.value, TransportError) and info.value.path == path
+    assert not scope.transport.is_open
 
 
 def test_trigger_code_is_at_the_corrected_volts(tmp_path):

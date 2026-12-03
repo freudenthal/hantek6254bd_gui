@@ -275,23 +275,16 @@ class Scope:
             self.dds_scale = gen.dds_scale(bytes(getattr(self.transport, "unknown_info", b"")
                                                  or b""))
             self.fpga_version = getattr(self.transport, "fpga_version", None)
+            # A damaged user file raises CalibrationFileError (not a TransportError): the user
+            # must fix the file, so the GUI does not try again (stage 160).
             if self.zero_trim_path is not None:
-                try:
-                    self.zero_trim = ZeroTrim.load(self.zero_trim_path, self.device_id)
-                except CalibrationError as exc:
-                    raise CaptureError(str(exc)) from exc
+                self.zero_trim = ZeroTrim.load(self.zero_trim_path, self.device_id)
             self.gain_match = GainMatch(self.device_id)
             if self.gain_match_path is not None:
-                try:
-                    self.gain_match = GainMatch.load(self.gain_match_path, self.device_id)
-                except CalibrationError as exc:
-                    raise CaptureError(str(exc)) from exc
+                self.gain_match = GainMatch.load(self.gain_match_path, self.device_id)
             self.volts_cal = VoltsCal(device=self.device_id)
             if self.volts_cal_path is not None:
-                try:
-                    self.volts_cal = VoltsCal.load(self.volts_cal_path, self.device_id)
-                except CalibrationError as exc:
-                    raise CaptureError(str(exc)) from exc
+                self.volts_cal = VoltsCal.load(self.volts_cal_path, self.device_id)
             self._reset_state()
             self.initialize_frontend()
         except BaseException:

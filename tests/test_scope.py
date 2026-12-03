@@ -484,11 +484,29 @@ def test_zero_trim_of_another_scope_is_not_used(tmp_path):
 
 
 def test_damaged_zero_trim_raises_and_closes(tmp_path):
+    # Stage 160: a damaged user file is a CalibrationFileError, not a TransportError.
+    from hantek6254.device.calibration import CalibrationFileError
+    from hantek6254.usb import TransportError
+
     path = tmp_path / "zero-trim.json"
     path.write_text("{", encoding="utf-8")
     scope, _, _ = make_scope(zero_trim_path=path)
-    with pytest.raises(CaptureError, match="damaged"):
+    with pytest.raises(CalibrationFileError, match="damaged") as info:
         scope.open()
+    assert not isinstance(info.value, TransportError) and info.value.path == path
+    assert not scope.transport.is_open
+
+
+def test_damaged_gain_match_raises_and_closes(tmp_path):
+    from hantek6254.device.calibration import CalibrationFileError
+    from hantek6254.usb import TransportError
+
+    path = tmp_path / "gain-match.json"
+    path.write_text("[]", encoding="utf-8")
+    scope, _, _ = make_scope(gain_match_path=path)
+    with pytest.raises(CalibrationFileError, match="Gain match file") as info:
+        scope.open()
+    assert not isinstance(info.value, TransportError) and info.value.path == path
     assert not scope.transport.is_open
 
 

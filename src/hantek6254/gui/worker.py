@@ -5,9 +5,12 @@ signals, and it gets frames and state through the worker signals.
 
 Errors:
 * CaptureError (a bad or missing frame): `failed`, then arm again. Acquisition continues.
-* Another TransportError (the scope is disconnected or USB failed): close the device, stop,
-  emit `closed`, and try to open the device again every `retry_ms`.
-* Any other exception: `failed`, then stop.
+* Another TransportError (the scope is disconnected or USB failed), also at open: close the
+  device, stop, emit `closed`, and try to open the device again every `retry_ms`.
+* Any other exception at open (for example CalibrationFileError, a damaged calibration file):
+  a permanent error. Close the device, stop, emit `closed`, then `failed`, and do not try
+  again (stage 160). For a damaged file the text names the file.
+* Any other exception after open: `failed`, then stop.
 
 Generator: the worker sends the window's generator settings at each open (also after a
 reconnect) and switches the output off at shut-down.
@@ -24,6 +27,7 @@ from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 
 from ..acquisition.decode import decode
 from ..acquisition.interface import ScopeDevice
+from ..device.calibration import CalibrationFileError
 from ..device.generator import GeneratorSettings
 from ..device.scope import CaptureError, Settings, Trigger
 from ..usb.transport import TransportError
@@ -44,7 +48,8 @@ class AcquisitionWorker(QObject):
     opened = pyqtSignal(float)
     """The device is open and the settings are applied. The value is the actual sample rate."""
     closed = pyqtSignal(str)
-    """The device did not open, or it was lost. The worker tries again every retry_ms."""
+    """The device did not open, or it was lost. After a TransportError the worker tries again
+    every retry_ms. After a permanent error at open, `failed` follows and there is no retry."""
     configured = pyqtSignal(float)
     """New settings are applied. The value is the actual sample rate."""
     frame_ready = pyqtSignal(object, object, object)
@@ -103,8 +108,11 @@ class AcquisitionWorker(QObject):
             if self.generator is not None:
                 # The output can be on from an earlier session: the window state wins.
                 device.set_generator(self.generator)
-        except Exception as exc:  # noqa: BLE001  (every device error goes to the GUI)
+        except TransportError as exc:
             self._lose(device, exc)
+            return
+        except Exception as exc:  # noqa: BLE001  (every device error goes to the GUI)
+            self._fail_open(device, exc)
             return
         self.opened.emit(rate)
 
@@ -192,6 +200,16 @@ class AcquisitionWorker(QObject):
         self.closed.emit(describe(exc))
         if not self._ended and self._retry is not None:
             self._retry.start()
+
+    def _fail_open(self, device: ScopeDevice | None, exc: Exception) -> None:
+        """A permanent error at open: report it once and do not try again."""
+        self.stop()
+        self._close_device(device)
+        self.closed.emit(describe(exc))
+        text = describe(exc)
+        if isinstance(exc, CalibrationFileError):
+            text += f" Delete the file or make it again: {exc.path}"
+        self.failed.emit(text)
 
     def _handle(self, exc: Exception) -> None:
         if isinstance(exc, CaptureError):
