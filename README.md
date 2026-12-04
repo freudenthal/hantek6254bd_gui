@@ -12,7 +12,8 @@ This version is not complete.
 * The application operates the real scope: 4 channels, volts per division, coupling, probe
   factor, vertical position, timebase, horizontal position, record length, and an edge trigger.
 * Measurements, cursors, record files (save and open), and CSV export are available.
-* Zero calibration and gain match commands correct the offset and gain (see Accuracy).
+* Zero calibration and gain match commands correct the offset and gain (see Accuracy). A
+  volts correction file corrects the volts of each channel and range (see Volts correction).
 * A desktop shortcut starts the application with one click.
 * The window sets the signal generator output (see Signal generator). Python code can also
   set it.
@@ -27,7 +28,7 @@ This version is not complete.
 ## Install
 
 ```
-git clone <repository URL> hantek6254
+git clone https://github.com/freudenthal/hantek6254bd_gui hantek6254
 cd hantek6254
 uv sync
 ```
@@ -65,9 +66,10 @@ The shortcut "Hantek 6254BD" starts the application with no console window. It u
 environment of this folder: if you move or delete the folder, or delete `.venv`, run `uv sync`
 and the command again. `uv run hantek6254 --remove-shortcut` deletes the shortcut.
 
-When the application starts from the shortcut, it writes a log to
-`%LOCALAPPDATA%\hantek6254\hantek6254.log`. If an unexpected error occurs, a message box shows
-it and the log holds the details.
+At each start (from the shortcut or with `uv run hantek6254`) the application writes a log
+to `%LOCALAPPDATA%\hantek6254\hantek6254.log`: connect, disconnect, and errors.
+A message that repeats is written one time, with the number of repeats. If an unexpected error
+occurs, the capture stops, a message box shows it, and the log holds the details.
 
 ### Buttons
 
@@ -126,8 +128,10 @@ The **File** menu has these commands. Save and Export use the last frame (or the
   the volts per division and the positions, and use the cursors. Push **Run** or **Single** to go
   back to the scope, with the settings of the record.
 * **Save record** (Ctrl+S) — save the raw samples and the settings as a record file. The file
-  format is the same as the format of the hantek6254bd-mac application. Each application can
-  open the record files of the other.
+  format is the format of the hantek6254bd-mac application. A record saved with a volts
+  correction (see Volts correction) has one more item, `gains`: the volts factor of each
+  channel. The hantek6254bd-mac application can refuse such a file. This application opens
+  the record files of hantek6254bd-mac.
 * **Export CSV** (Ctrl+E) — save a CSV file with one line for each sample: `time_s`, the volts
   of each channel (`CH1_V` ...), and the raw ADC codes (`CH1_code` ...). Time 0 is the trigger
   point.
@@ -138,7 +142,10 @@ The vertical axis shows divisions. One division is the volts per division of the
 the legend shows. The legend also shows a vertical position that is not 0. The horizontal axis shows the time from the trigger point.
 
 The status bar shows the state, the sample rate, the trigger status of the last frame, the frame
-count, and the frame rate.
+count, the frame rate, the calibration files in use, and the last message. The calibration
+label is `Cal: zero gain volts`: each word is `-` when that file is not in use (no file, an
+empty file, or a file of a different scope). Hold the mouse on the label to see the file
+paths. Hold the mouse on the message to see all of a long message.
 
 ### Zoom and scroll
 
@@ -167,14 +174,36 @@ fully out of the view, it moves into the view.
   **No device**. Connect the scope again. The application connects again and keeps your
   settings. Push **Run** to start the capture again.
 * If a frame is not valid, the status bar shows the error and the capture continues.
+* If a calibration file (`zero-trim.json`, `gain-match.json`, or `volts-cal.json`) is
+  damaged, the application does not open the scope. The status bar shows **No device** and
+  `Error: ...` with the file name and "Delete the file or make it again". The application
+  does not try again. Delete the file or make it again, then start the application again.
+* The first frame after each connection is not shown: on the scope it can read up to 16 %
+  too much peak-to-peak.
+
+### Window settings
+
+When you close the window, the application saves your settings in
+`%LOCALAPPDATA%\hantek6254\window-state.json`: the channels (on or off, volts per division,
+coupling, probe factor, vertical position), the time per division, horizontal position, depth,
+trigger, the signal generator values, the cursor mode, the last folder, and the window size
+and position. At the next start the window uses them. The signal generator output is always
+off at start. If the file is not valid, the window uses the default settings and writes a
+warning to the log. To go back to the default settings, close the application and delete the
+file. The simulated device (`--simulated`) does not read or write the file.
 
 ### Accuracy
 
-These values were measured on one 6254BD with the probe compensation output (0 to 2 V, 1 kHz)
-and open inputs. Other units can be different.
+These values were measured on one 6254BD with the probe compensation output (1 kHz), open
+inputs, and a FNIRSI 2C53T meter as the DC reference. Other units can be different.
 
-* **Voltage** — at 0.5 to 10 V/div the amplitude is correct within the resolution (2.000 V at
-  1 V/div). After the gain match (see below): up to 250 MSa/s a channel reads the same within
+* **Volts** — without a volts correction file, the scope reads 1.5 to 5.8 % low (1.5 to 1.9 %
+  at 2 V/div, 3.4 to 3.9 % at 0.2 to 1 V/div, 5.3 to 5.8 % at 10 to 100 mV/div; one channel
+  1.4 to 1.8 % different from the others). With the volts correction file of the scope (see
+  Volts correction): within ±0.5 % of the meter at 10 mV/div to 10 V/div with 1, 2, or 4
+  channels, and within 0.35 % at 5 mV/div. At 2 mV/div the factor repeats only to about ±2 %.
+  The probe compensation output of the measured scope is about 2.08 V, not 2.00 V.
+* **Channel match** — after the gain match (see below): up to 250 MSa/s a channel reads the same within
   0.2 % with any set of channels (measured on CH3 and CH4), and at 500 MSa/s and 1 GSa/s
   within 0.5 % of the low-rate
   value. Neighbouring samples agree within about 0.2 code. Without the gain match: with two or
@@ -184,7 +213,13 @@ and open inputs. Other units can be different.
 * **Zero level** — without a zero calibration, the zero level at 20 mV/div and below is too
   high by about 2 to 3 mV (at 2 mV/div, more than 1 division). After the zero calibration (see
   below) it is within 0.3 code (0.012 division) at 20 mV/div and above, and within about 0.3 mV
-  at 2 to 10 mV/div.
+  at 2 to 10 mV/div. With the CH2 input shorted it was within 0.06 mV at 2 mV/div to
+  0.1 V/div. (On the test bench all channels read about −5.5 mV at 0 V: the cause was the
+  bench ground wiring, not the scope.)
+* **AC coupling** — at 1 V/div, 1 kHz: the mean is within 0.15 code of 0 V, the amplitude
+  within 0.03 % of DC coupling, and the tilt of the square wave 0.11 %.
+* **First frame** — the first frame after the scope opens reads 10 to 16 % too much
+  peak-to-peak. The window does not show it.
 * **Time** — all sample rates agree within 0.001 %. The trigger point (time 0) is within 1
   sample of the edge up to 250 MSa/s, and within 3 samples at 500 MSa/s and 1 GSa/s.
 * **Bandwidth** — not measured.
@@ -220,6 +255,21 @@ The command saves the result in `%LOCALAPPDATA%\hantek6254\gain-match.json`. The
 uses it for the same scope only. An input with no match uses the values of the other inputs
 (4 ADC inputs) or the amplitude table correction (500 MSa/s and 1 GSa/s).
 
+### Volts correction
+
+The zero calibration and the gain match make the channels and modes agree with each other.
+They do not make the volts correct. The file `%LOCALAPPDATA%\hantek6254\volts-cal.json` holds
+a factor (true volts / shown volts) for each channel and volts per division, measured against
+a voltage reference. It can also hold a correction for the signal generator.
+
+* The file belongs to one scope: it holds the identification of the scope, and the
+  application does not use it with a different scope.
+* The application uses it when it opens the scope. The volts, the measurements, the
+  cursors, and CSV export use the factors. The trigger level is at the corrected volts.
+* With no file, the application uses the nominal scale (see Accuracy).
+* The application has no command to make the file. Make it from your own measurements
+  against a voltage reference. A factor must be from 0.85 to 1.2.
+
 ### Signal generator
 
 The scope has a signal generator output ("Gen Out"). The row "Signal generator" under the
@@ -251,8 +301,10 @@ with Scope() as scope:
 ```
 
 * `wave`: `"sine"`, `"square"`, `"ramp"`, or `"dc"`.
-* `frequency`: more than 0 Hz, up to 25 MHz. Above about 2 MHz the amplitude falls (−13 dB at
-  25 MHz, measured with the output on CH1).
+* `frequency`: more than 0 Hz, up to 25 MHz. Above about 2 MHz the amplitude falls (−0.7 dB
+  at 2 MHz, −8.3 dB at 10 MHz, −18.8 dB at 25 MHz, measured with 6 scope inputs on the
+  output; a second scope saw the same fall, so the cause is the generator and the cable
+  load).
 * `amplitude`: the peak from the offset (half of Vpp), 0 to 3.5 V. `offset`: −3.5 to 3.5 V.
   Amplitude + |offset| must not be more than 3.5 V. For `"dc"`, the output is the offset.
 * `duty`: 0.01 to 0.99. Square: the high part of the period. Ramp: the rising part (0.5 gives
@@ -262,9 +314,18 @@ with Scope() as scope:
 From Python, the output stays on when your script closes the scope, also after the scope is
 opened again. To stop it, send the settings with `enabled=False`.
 
-Accuracy, measured on one scope with the output on CH1: frequency +0.025 %; amplitude 3–8 %
-low; offset about 3.5 % high. The cause can be the generator or the scope gain; no outside
-reference was used.
+`Scope()` with no arguments does not use the generator correction. To use it from Python:
+`Scope(volts_cal_path=default_volts_path())`, with
+`from hantek6254.device.calibration import default_volts_path`. The window always uses it.
+
+Accuracy, measured on one scope against the FNIRSI meter and on CH1 of the scope:
+
+* Without a correction: DC and offset 1.0695 × set value + 11.3 mV; amplitude 3.7 to 8.4 %
+  low; frequency +0.024 %.
+* With the generator correction in `volts-cal.json`: DC within −1.0 to +2.0 mV from −1.8 to
+  +2.6 V; amplitude −0.29 to −0.51 % (0.05 Hz, meter) and +0.57 to +0.76 % (CH1 with its volts
+  correction; −2.2 % at 100 mV); offset and DC −2.6 to −15.9 mV (CH1); frequency within
+  0.0001 % at 1 and 10 kHz.
 
 ## Install the WinUSB driver for the real scope
 
