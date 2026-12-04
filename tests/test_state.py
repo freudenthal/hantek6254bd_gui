@@ -2,53 +2,29 @@
 
 import json
 import logging
-import os
-import sys
-import time
 import types
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import pytest
+from PyQt6.QtWidgets import QApplication
 
-import pytest  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
-
-from hantek6254.device.generator import GeneratorSettings  # noqa: E402
-from hantek6254.gui import state as state_module  # noqa: E402
-from hantek6254.gui.controls import DEFAULT_TIMEBASE  # noqa: E402
-from hantek6254.gui.state import STATE_VERSION, WindowState, load, save  # noqa: E402
-from hantek6254.gui.window import MainWindow  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
-def wait_until(condition, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        QApplication.processEvents()
-        if condition():
-            return True
-        time.sleep(0.002)
-    return False
+from hantek6254.device.generator import GeneratorSettings
+from hantek6254.gui import state as state_module
+from hantek6254.gui.controls import DEFAULT_TIMEBASE
+from hantek6254.gui.state import STATE_VERSION, WindowState, load, save
+from hantek6254.gui.window import MainWindow
+from helpers import wait_until
 
 
 @pytest.fixture
-def windows(qapp):
-    made = []
+def windows(make_window):
+    """A window on the simulated device, ready (not only a message)."""
 
     def make(**kwargs):
-        window = MainWindow(**kwargs)
-        made.append(window)
+        window = make_window(**kwargs)
         assert wait_until(lambda: window.device_ready)
         return window
 
-    yield make
-    for window in made:
-        window.close()
-        window.deleteLater()
-    QApplication.processEvents()
+    return make
 
 
 def example(tmp_path) -> WindowState:
@@ -235,19 +211,6 @@ def test_no_state_path_reads_and_writes_no_file(tmp_path, windows, monkeypatch):
     window.close()
     assert state_module.default_state_path().read_text(encoding="utf-8") == "{not json"
     assert sorted(p.name for p in (tmp_path / "hantek6254").iterdir()) == ["window-state.json"]
-
-
-@pytest.fixture
-def app_env(monkeypatch, tmp_path):
-    from hantek6254.gui import launcher
-
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
-    monkeypatch.setattr(launcher, "on_error", None)
-    yield tmp_path
-    for handler in list(launcher.log.handlers):
-        launcher.log.removeHandler(handler)
-        handler.close()
 
 
 def test_app_main_passes_the_state_path_for_the_scope_only(qapp, monkeypatch, app_env):

@@ -12,7 +12,7 @@ from fake_usb import scope_device
 from hantek6254.acquisition import SimulatedScope
 from hantek6254.device import CaptureError, GeneratorError, GeneratorSettings
 from hantek6254.device import generator as gen
-from test_scope import make_scope, writes
+from helpers import make_scope, writes
 
 REAL_INFO = bytes.fromhex("0000A503FFFFABAB")   # EEPROM 0x15E0 of our scope
 SCALE = 933 / 1024

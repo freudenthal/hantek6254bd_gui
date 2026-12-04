@@ -1,23 +1,13 @@
 """Timebase and trigger level functions, and the control panel."""
 
-import os
+import pytest
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-import pytest  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
-
-from hantek6254.device import Scope, Settings  # noqa: E402
-from hantek6254.device.timing import CLOCK, max_rate  # noqa: E402
-from hantek6254.gui.controls import (  # noqa: E402
+from hantek6254.device import Scope, Settings
+from hantek6254.device.timing import CLOCK, max_rate
+from hantek6254.gui.controls import (
     DEPTH, TIMEBASES, ControlPanel, format_rate, format_seconds, format_si, format_volts,
     timebase_rate, trigger_code,
 )
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def test_timebases_are_1_2_5_from_5_ns_to_100_ms():

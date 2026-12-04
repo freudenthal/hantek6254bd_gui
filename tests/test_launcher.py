@@ -1,18 +1,15 @@
 """Launcher tests (stage 110): icon, log, error box, shortcuts. No scope, no real shortcut."""
 
-import os
 import subprocess
 import sys
 import threading
 import types
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import pytest
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
-import pytest  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
-
-from hantek6254.gui import app as app_module  # noqa: E402
-from hantek6254.gui import launcher  # noqa: E402
+from hantek6254.gui import app as app_module
+from hantek6254.gui import launcher
 
 
 @pytest.fixture
@@ -22,11 +19,6 @@ def local(tmp_path, monkeypatch, qapp):
     for handler in list(launcher.log.handlers):
         launcher.log.removeHandler(handler)
         handler.close()
-
-
-@pytest.fixture
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

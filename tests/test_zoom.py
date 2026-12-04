@@ -1,23 +1,19 @@
 """Stage 115: zoom and scroll on the time axis. Offscreen, simulated device (I-03, I-04)."""
 
-import os
+import pytest
+import pyqtgraph as pg
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QMouseEvent, QWheelEvent
+from PyQt6.QtWidgets import QApplication
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-import pytest  # noqa: E402
-import pyqtgraph as pg  # noqa: E402
-from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
-from PyQt6.QtGui import QMouseEvent, QWheelEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
-
-from hantek6254.device.timing import RANGES  # noqa: E402
-from hantek6254.gui.controls import TIMEBASES  # noqa: E402
-from hantek6254.gui.view import (  # noqa: E402
+from hantek6254.device.timing import RANGES
+from hantek6254.gui.controls import TIMEBASES
+from hantek6254.gui.view import (
     MIN_SAMPLES, axis_label, format_tick, tick_step, view_limits, view_ticks, window_range,
     zoom_factor,
 )
 
-from test_gui import make_window, qapp, single, wait_until  # noqa: E402,F401
+from helpers import single, wait_until
 
 LEFT = Qt.MouseButton.LeftButton
 NO_BUTTON = Qt.MouseButton.NoButton

@@ -3,19 +3,16 @@
 They run offscreen with the simulated device (invariants I-03 and I-04).
 """
 
-import os
 import threading
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import pytest
 
-import pytest  # noqa: E402
-
-from hantek6254.acquisition import SimulatedScope  # noqa: E402
-from hantek6254.device import GeneratorSettings  # noqa: E402
-from hantek6254.gui.generator_panel import (  # noqa: E402
+from hantek6254.acquisition import SimulatedScope
+from hantek6254.device import GeneratorSettings
+from hantek6254.gui.generator_panel import (
     GeneratorPanel, format_frequency, parse_frequency, step_125,
 )
-from test_gui import Plug, make_window, qapp, wait_until  # noqa: E402,F401  (fixtures)
+from helpers import Plug, wait_until
 
 
 @pytest.mark.parametrize("text, hertz", [

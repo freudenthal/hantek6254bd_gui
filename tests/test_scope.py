@@ -8,39 +8,15 @@ import struct
 
 import pytest
 
-from fake_usb import finder_for, scope_device, usb_error
+from fake_usb import scope_device, usb_error
 from hantek6254.device import CaptureError, Scope, Settings, SettingsError, Trigger
 from hantek6254.device.scope import start_address, trigger_index
 from hantek6254.device.timing import capture_window
-from hantek6254.usb import Transport
+from helpers import make_scope, writes
 
 
 def spi_adc(register, value):
     return struct.pack("<BBBHBBB", 8, 0, 0, value, register, 4, 0)
-
-
-class Clock:
-    def __init__(self):
-        self.now = 0.0
-        self.sleeps = []
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-    def __call__(self):
-        return self.now
-
-
-def make_scope(dev=None, **options):
-    dev = dev or scope_device()
-    clock = Clock()
-    transport = Transport(backend=object(), finder=finder_for(dev), sleep=clock.sleep)
-    return Scope(transport, sleep=clock.sleep, clock=clock, **options), dev, clock
-
-
-def writes(dev, start=0):
-    return [e[2] for e in dev.log[start:] if e[0] == "write"]
 
 
 def opened():
@@ -412,7 +388,7 @@ def amplitude_reply(values):
 def test_open_reads_amplitude_table_and_device_id():
     scope, dev, _ = opened()
     assert ("ctrl_in", 0xA2, 0x1B00, 0, 578) in dev.log
-    # The fake device answers zeros: no signature, so the gains are x1.
+    # scope_device() answers a blank table (zeros): no signature, so the gains are x1.
     assert not scope.amplitude.valid
     assert scope.device_id == DEVICE_ID and len(scope.zero_trim) == 0
 

@@ -1,82 +1,25 @@
-"""GUI tests. They run offscreen with the simulated device (invariants I-03 and I-04)."""
+"""GUI tests. They run offscreen with the simulated device (invariants I-03 and I-04).
+
+conftest.py sets the offscreen platform, the I-03 guard and the shared fixtures (stage 230).
+"""
 
 import dataclasses
 import logging
-import os
-import sys
 import threading
 import time
 import types
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import pytest
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-import pytest  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
-
-from hantek6254.acquisition import SimulatedScope  # noqa: E402
-from hantek6254.device import CaptureError  # noqa: E402
-from hantek6254.device.timing import RANGES  # noqa: E402
-from hantek6254.gui.controls import TIMEBASES, timebase_rate  # noqa: E402
-from hantek6254.gui.window import COLUMNS, MainWindow  # noqa: E402
-from hantek6254.usb import DeviceNotFound, TransportError  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def no_real_usb(monkeypatch):
-    """I-03 guard: a Transport made without a finder reads usb.core.find at that time."""
-    import usb.core
-
-    def guard(*args, **kwargs):
-        raise AssertionError("I-03: real USB access in a test")
-
-    monkeypatch.setattr(usb.core, "find", guard)
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
-def wait_until(condition, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        QApplication.processEvents()
-        if condition():
-            return True
-        time.sleep(0.002)
-    return False
-
-
-@pytest.fixture
-def make_window(qapp):
-    windows = []
-
-    def make(factory=SimulatedScope, **kwargs):
-        window = MainWindow(device_factory=factory, **kwargs)
-        windows.append(window)
-        assert wait_until(lambda: window.device_ready or window.message_label.text())
-        return window
-
-    yield make
-    for window in windows:
-        window.close()
-        window.deleteLater()
-    QApplication.processEvents()
-
-
-@pytest.fixture
-def app_env(monkeypatch, tmp_path):
-    """For a test that calls app.main(): the user files in tmp_path; sys.excepthook and the
-    stop action restored; the log handlers removed and closed after (stage 170)."""
-    from hantek6254.gui import launcher
-
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
-    monkeypatch.setattr(launcher, "on_error", None)
-    yield tmp_path
-    for handler in list(launcher.log.handlers):
-        launcher.log.removeHandler(handler)
-        handler.close()
+from hantek6254.acquisition import SimulatedScope
+from hantek6254.device import CaptureError
+from hantek6254.device.timing import RANGES
+from hantek6254.gui.controls import TIMEBASES, timebase_rate
+from hantek6254.gui.window import COLUMNS, DEFAULT_SETTINGS, DEFAULT_TRIGGER, MainWindow
+from hantek6254.gui.worker import AcquisitionWorker
+from hantek6254.usb import DeviceNotFound, TransportError
+from helpers import Plug, single, wait_until
 
 
 def buttons(window):
@@ -201,31 +144,6 @@ def test_open_error_shows_and_disables_buttons(make_window):
     assert buttons(window) == (False, False, False)
     assert window.fps_label.text() == "" and window.trigger_label.text() == ""
     assert window.cal_label.text() == ""
-
-
-class Plug:
-    """A device factory. The scope is connected only when `connected` is True."""
-
-    def __init__(self, connected=True):
-        self.connected = connected
-        self.devices = []
-
-    def __call__(self):
-        plug = self
-
-        class Device(SimulatedScope):
-            def open(self):
-                if not plug.connected:
-                    raise DeviceNotFound("No scope found.")
-                super().open()
-
-            def poll(self):
-                if not plug.connected:
-                    raise DeviceNotFound("The scope is disconnected.")
-                return super().poll()
-
-        self.devices.append(Device())
-        return self.devices[-1]
 
 
 def test_window_connects_when_scope_is_connected(make_window):
@@ -410,14 +328,36 @@ def test_level_line_drag_sets_level(make_window):
     assert window.level_line.value() == pytest.approx(-1.0)   # -2 V at 2 V/div
 
 
-def test_run_frame_rate(make_window):
-    window = make_window()
-    window.run_button.click()
-    assert wait_until(lambda: window.frame_count >= 2)
-    start, t0 = window.frame_count, time.perf_counter()
-    wait_until(lambda: False, 1.0)
-    rate = (window.frame_count - start) / (time.perf_counter() - t0)
-    assert 25 <= rate <= 31
+def test_frame_rate_cap_on_a_fake_clock(qapp):
+    """At most one frame per 1/30 s. A frame that is ready early waits, and it is that frame
+    that goes out when the interval has passed. The worker runs in this thread and the test
+    calls its timer slot; the clock moves 1 ms per tick. guishot checks the real rate."""
+    now = [0.0]
+    polled = []
+
+    class Device(SimulatedScope):
+        def poll(self):
+            frame = super().poll()
+            polled.append(frame)
+            return frame
+
+    sent = []
+    worker = AcquisitionWorker(Device, DEFAULT_SETTINGS, DEFAULT_TRIGGER, poll_ms=10**6,
+                               clock=lambda: now[0])
+    worker.frame_ready.connect(lambda frame, wave, probes: sent.append((now[0], frame)))
+    worker.open_device()
+    worker.run()
+    worker._timer.stop()
+    for step in range(1000):
+        now[0] = step * 0.001
+        worker._tick()
+    worker.shutdown()
+    times = [when for when, _ in sent]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert times[0] == 0.001                      # the first frame after open is dropped (G-18)
+    assert all(1 / 30 <= gap < 1 / 30 + 0.001 + 1e-9 for gap in gaps)
+    assert len(sent) == 30                        # 0.001 s, then one each 34 ms to 0.987 s
+    assert [frame for _, frame in sent] == polled[1:len(sent) + 1]   # the waiting frame, in order
 
 
 def test_close_ends_worker_thread_and_closes_device(make_window):
@@ -436,11 +376,6 @@ def test_close_ends_worker_thread_and_closes_device(make_window):
 
 
 # Stage 090: measurements, cursors, positions, depth, files, replay.
-
-def single(window, count=1):
-    window.single_button.click()
-    assert wait_until(lambda: window.frame_count == count and window.state == "Stopped")
-
 
 def cell(window, ch, column):
     return window.table.item(ch, COLUMNS.index(column)).text()
