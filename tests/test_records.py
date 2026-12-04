@@ -7,6 +7,8 @@ import pytest
 
 from hantek6254.acquisition import SimulatedScope
 from hantek6254.analysis import Record, RecordError
+import dataclasses
+
 from hantek6254.device import Settings, Trigger
 
 
@@ -165,3 +167,34 @@ def test_from_frame_settings():
     assert rec.settings.depth == 4096 and rec.trigger_index == 2048
     wave = rec.waveform()
     assert np.ptp(wave.volts[0]) == pytest.approx(2.0, abs=0.1)
+
+
+# Stage 250: clip codes of a saturated ADC (G-19).
+
+def test_clip_codes_round_trip(tmp_path):
+    rec = record(channels=(0, 1))
+    assert rec.clip_codes == ((0, 255),) * 4
+    raw = (bytes([252]) * rec.depth, rec.raw[1])
+    rec = dataclasses.replace(rec, raw=raw, clip_codes=((3, 252), (0, 255), (0, 255), (0, 255)))
+    path = tmp_path / "c.hk6254"
+    rec.save(path)
+    assert json.loads(path.read_text())["clip_codes"] == [[3, 252], [0, 255], [0, 255], [0, 255]]
+    loaded = Record.load(path)
+    assert loaded == rec and loaded.waveform().clipped == (True, False)
+
+
+def test_clip_codes_from_frame():
+    frame = capture(channels=(0,))
+    frame = dataclasses.replace(frame, clip_codes=((8, 247),) + ((0, 255),) * 3)
+    rec = Record.from_frame(frame, (1, 1, 1, 1), Trigger(), 1.0, 0.5e-3)
+    assert rec.clip_codes == frame.clip_codes
+
+
+@pytest.mark.parametrize("value", [
+    [0, 255], [[0, 255]] * 3, [[0, 255]] * 3 + [[0, 300]], [[0, 255]] * 3 + [[200, 100]],
+    [[0, 255]] * 3 + [[True, 255]], [[0, 255]] * 3 + [[128, 255]], [[0, 255]] * 3 + [[3.0, 252]],
+    "x",
+])
+def test_bad_clip_codes_are_rejected(tmp_path, value):
+    with pytest.raises(RecordError, match="clip codes"):
+        Record.load(write(tmp_path, upstream_like(clip_codes=value)))

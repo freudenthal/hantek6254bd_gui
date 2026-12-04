@@ -117,7 +117,9 @@ that are not on the screen. Mean and RMS are not cycle values: a part of a perio
 ends changes them a little. The frequency comes from the rising crossings of the middle level,
 with a hysteresis of 10 % of peak-to-peak. It shows — if the record has fewer than 2 rising
 crossings. **Clipped** means that the signal goes outside the input range: the values are not
-correct. While the capture runs, the table changes 4 times per second.
+correct. At 500 MSa/s and 1 GSa/s the scope multiplies the data by a factory gain; the
+application uses the codes of a clipped signal at that gain, so **Clipped** is correct in all
+modes. While the capture runs, the table changes 4 times per second.
 
 ### Files
 
@@ -130,7 +132,9 @@ The **File** menu has these commands. Save and Export use the last frame (or the
 * **Save record** (Ctrl+S) — save the raw samples and the settings as a record file. The file
   format is the format of the hantek6254bd-mac application. A record saved with a volts
   correction (see Volts correction) has one more item, `gains`: the volts factor of each
-  channel. The hantek6254bd-mac application can refuse such a file. This application opens
+  channel. A record of a frame at a factory gain below 1 has one more item, `clip_codes`: the
+  codes of a clipped signal for each channel. The hantek6254bd-mac application can refuse
+  such a file. This application opens
   the record files of hantek6254bd-mac.
 * **Export CSV** (Ctrl+E) — save a CSV file with one line for each sample: `time_s`, the volts
   of each channel (`CH1_V` ...), and the raw ADC codes (`CH1_code` ...). Time 0 is the trigger

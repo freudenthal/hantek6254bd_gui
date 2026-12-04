@@ -28,6 +28,7 @@ from .calibration import (
     VoltsCal,
     ZeroTrim,
     fine_gain_writes,
+    clip_codes,
     gain_packet,
     lane_order,
     stream_channels,
@@ -100,6 +101,9 @@ class Frame:
     settings: Settings | None = field(repr=False, default=None)
     gains: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     """Volts factor of each channel (0-3) at its range: true volts / nominal volts."""
+    clip_codes: tuple[tuple[int, int], ...] = ((0, 255),) * 4
+    """Codes of a saturated ADC for each channel (0-3): (low, high). (0, 255) at stream gain
+    1024; inside that range at a cmd 0x1E gain below 1024 (stage 250, G-19)."""
 
 
 class Scope:
@@ -502,8 +506,10 @@ class Scope:
             if not 0 <= index < self.depth:
                 raise CaptureError(f"Trigger index {index} is outside the record.")
         data = self.read_frozen(start)
+        limits = clip_codes(self._gains,
+                            stream_channels(self.adc_inputs, lane_order(self.channels)))
         return Frame(data, self.channels, self.rate, self.depth, triggered, index, start,
-                     self.settings, self.volts_cal.gains(self.settings.ranges))
+                     self.settings, self.volts_cal.gains(self.settings.ranges), limits)
 
     def read_frozen(self, address: int) -> tuple[bytes, ...]:
         """Read the record that starts at a ring address. Split it into channels."""

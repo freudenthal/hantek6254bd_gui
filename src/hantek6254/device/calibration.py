@@ -242,20 +242,49 @@ def stream_channels(adc_inputs: int, order: tuple[int, ...]) -> tuple[int, ...]:
     return (order[0],) * 4
 
 
+def gain_offset(gain: int, zero: int = 128) -> int:
+    """cmd 0x1E offset of one stream, in 1/1024 code, signed. 0 at gain 1024."""
+    if gain == AMPLITUDE_UNITY:
+        return 0
+    return math.floor(((1 - gain / AMPLITUDE_UNITY) * zero + 0.5) * 1024 + 0.5)
+
+
 def gain_packet(gains, zero: int = 128) -> bytes:
     """cmd 0x1E: 4 stream gains (1024 = x1), then 4 offsets that keep `zero` in place.
 
     The FPGA truncates after the multiply. The offset adds half a code to round. The vendor
     SDK does not add it (the zero then moves down by up to 1 code).
     """
-    offsets = []
-    for g in gains:
-        if g == AMPLITUDE_UNITY:
-            offsets.append(0)
-            continue
-        value = math.floor(((1 - g / AMPLITUDE_UNITY) * zero + 0.5) * 1024 + 0.5)
-        offsets.append(value & 0x1FFFFFF)
+    offsets = [gain_offset(g, zero) & 0x1FFFFFF for g in gains]
     return struct.pack("<H4H4I", 0x1E, *gains, *offsets)
+
+
+CODE_LIMITS = (0, 255)
+"""Limit codes of a stream at gain 1024: the ADC codes 0 and 255."""
+
+
+def limit_codes(gain: int, zero: int = 128) -> tuple[int, int]:
+    """The codes that a saturated ADC (code 0 and code 255) gives after cmd 0x1E (stage 250).
+
+    The FPGA gives floor((code x gain + offset) / 1024) and clamps the result to 0-255. At a
+    gain of 1024 or more the limits are 0 and 255. Below 1024 they are inside that range:
+    gain 1000 gives 3 and 252, gain 960 gives 8 and 247 (measured, decisions.md §190).
+    """
+    offset = gain_offset(gain, zero)
+    low, high = ((code * gain + offset) // 1024 for code in CODE_LIMITS)
+    return max(0, min(255, low)), max(0, min(255, high))
+
+
+def clip_codes(gains, streams) -> tuple[tuple[int, int], ...]:
+    """Limit codes of each channel 0-3 for the 4 stream gains and the channel of each stream
+    (stream_channels()). A channel in two or more streams gets the highest low limit and the
+    lowest high limit. A channel in no stream gets CODE_LIMITS."""
+    pairs = []
+    for ch in range(4):
+        limits = [limit_codes(g) for g, stream in zip(gains, streams) if stream == ch]
+        pairs.append((max(low for low, _ in limits), min(high for _, high in limits))
+                     if limits else CODE_LIMITS)
+    return tuple(pairs)
 
 
 # Gain match (stage 106). Against 4 ADC inputs, a channel reads up to 7 % low at 1 GSa/s (1 ADC

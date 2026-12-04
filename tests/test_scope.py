@@ -834,3 +834,37 @@ def test_poll_error_after_ready_leaves_capture_not_armed():
     with pytest.raises(CaptureError, match="Incomplete record"):
         scope.poll()
     assert scope._armed is None
+
+
+# Stage 250: limit codes of a saturated ADC at the cmd 0x1E gains (G-19).
+
+from hantek6254.device.calibration import clip_codes, limit_codes  # noqa: E402
+
+
+def test_limit_codes_measured_on_the_scope():
+    assert limit_codes(1024) == (0, 255)
+    assert limit_codes(1107) == limit_codes(1040) == (0, 255)   # past 0-255: the FPGA clamps
+    assert limit_codes(1000) == (3, 252)
+    assert limit_codes(960) == (8, 247)
+
+
+def test_clip_codes_follow_the_streams():
+    assert clip_codes((1024,) * 4, (0, 1, 2, 3)) == ((0, 255),) * 4
+    assert clip_codes((1024, 1024, 1000, 1000), (0, 0, 1, 1)) == \
+        ((0, 255), (3, 252), (0, 255), (0, 255))
+    assert clip_codes((1024, 1000, 1107, 960), (2,) * 4) == \
+        ((0, 255), (0, 255), (8, 247), (0, 255))
+
+
+def test_frame_has_the_clip_codes_of_the_sent_gains():
+    dev = scope_device()
+    dev.ctrl_replies[(0xA2, 0x1B00)] = amplitude_reply({(0, 7): (1000, 1059, 1059)})
+    scope, dev, _ = make_scope(dev)
+    scope.open()
+    scope.apply(Settings((0.5,) * 4, ("DC",) * 4, 1e9, 4096, (0,)))
+    gain = round(1024 * 1000 / 1059)
+    assert scope._gains == (gain,) * 4 and limit_codes(gain)[0] > 0
+    scope.arm(Trigger(source=0, auto=True))
+    dev.bulk_replies.extend([b"\x02", struct.pack("<HHB", 0x1234, 0x2000, 0), bytes(4096)])
+    frame = scope.poll()
+    assert frame.clip_codes == (limit_codes(gain),) + ((0, 255),) * 3

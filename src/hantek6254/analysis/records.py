@@ -10,7 +10,9 @@ string for each channel), `rate` (Hz), `scales` (V/div at the BNC, 4), `probes` 
 level in volts at the probe tip), `trigger_index` (int or null), `time_div` (s), `channels`
 (1-based). A file can also have `averages` and `average` (averaged codes, one list for each
 channel), and `gains` (the volts factor of each of the 4 channels, stage 135; only when a factor
-is not 1). `gains` is not in the upstream format.
+is not 1), and `clip_codes` (the codes of a saturated ADC, a [low, high] pair for each of
+the 4 channels, stage 250; only when a pair is not [0, 255]). `gains` and `clip_codes` are not
+in the upstream format.
 """
 
 from __future__ import annotations
@@ -64,6 +66,8 @@ class Record:
     averages: int = 1
     gains: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     """Volts factor of each channel (true volts / nominal volts, stage 135)."""
+    clip_codes: tuple[tuple[int, int], ...] = ((0, 255),) * 4
+    """Codes of a saturated ADC for each channel (low, high), from Frame.clip_codes."""
 
     @property
     def depth(self) -> int:
@@ -89,7 +93,8 @@ class Record:
                    tuple(float(p) for p in probes), tuple(settings.coupling),
                    int(source), "Falling" if trigger.falling else "Rising",
                    float(level), frame.trigger_index, float(time_div), tuple(frame.channels),
-                   gains=tuple(float(g) for g in frame.gains))
+                   gains=tuple(float(g) for g in frame.gains),
+                   clip_codes=tuple((int(lo), int(hi)) for lo, hi in frame.clip_codes))
 
     # Volts
 
@@ -103,7 +108,8 @@ class Record:
         time = (np.arange(self.depth, dtype=np.float64) - self.origin) / self.rate
         volts = tuple(codes_to_volts(c, self.scales[ch], self.probes[ch], self.gains[ch])
                       for ch, c in zip(self.channels, self.codes()))
-        clipped = tuple(bool(min(r) == 0 or max(r) == 255) for r in self.raw)
+        clipped = tuple(bool(min(r) <= self.clip_codes[ch][0] or max(r) >= self.clip_codes[ch][1])
+                        for ch, r in zip(self.channels, self.raw))
         return Waveform(tuple(self.channels), volts, time, self.rate,
                         self.trigger_index is not None, clipped)
 
@@ -130,6 +136,8 @@ class Record:
             data.update(averages=self.averages, average=[list(a) for a in self.average])
         if any(g != 1.0 for g in self.gains):
             data["gains"] = [round(g, 6) for g in self.gains]
+        if any(tuple(pair) != (0, 255) for pair in self.clip_codes):
+            data["clip_codes"] = [list(pair) for pair in self.clip_codes]
         return data
 
     def save(self, filename) -> None:
@@ -187,6 +195,12 @@ class Record:
                            and VOLTS_FACTOR_LIMIT[0] <= g <= VOLTS_FACTOR_LIMIT[1]
                            for g in gains)):
             raise RecordError("The volts factors (gains) are not valid.")
+        limits = data.pop("clip_codes", [[0, 255]] * 4)
+        if (not isinstance(limits, list) or len(limits) != 4
+                or not all(isinstance(p, list) and len(p) == 2
+                           and all(type(v) is int for v in p)
+                           and 0 <= p[0] < CENTER < p[1] <= 255 for p in limits)):
+            raise RecordError("The clip codes are not valid.")
         ids = data.pop("channels")
         if (not isinstance(ids, list) or not ids
                 or any(type(i) is not int or i not in range(1, 5) for i in ids)
@@ -242,7 +256,7 @@ class Record:
         return cls(raw, float(rate), tuple(float(s) for s in scales),
                    tuple(float(p) for p in probes), couplings, source, slope, float(level),
                    index, float(time_div), channels, average, averages,
-                   tuple(float(g) for g in gains))
+                   tuple(float(g) for g in gains), tuple((lo, hi) for lo, hi in limits))
 
     def write_csv(self, filename) -> None:
         """Write time, volts, and codes of each sample. The header is as upstream:

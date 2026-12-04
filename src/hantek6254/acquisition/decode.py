@@ -51,7 +51,8 @@ class Waveform:
     rate: float
     triggered: bool
     clipped: tuple[bool, ...]
-    """True if the channel has a code at the ADC limit (0 or 255): the volts are not valid there."""
+    """True if the channel has a code at or past its limit codes (Frame.clip_codes; 0 and 255
+    at stream gain 1024): the volts are not valid there."""
 
 
 def decode(frame: Frame, probes=(1.0, 1.0, 1.0, 1.0)) -> Waveform:
@@ -60,6 +61,7 @@ def decode(frame: Frame, probes=(1.0, 1.0, 1.0, 1.0)) -> Waveform:
     for ch, codes in zip(frame.channels, frame.data):
         raw = np.frombuffer(codes, dtype=np.uint8)
         volts.append(codes_to_volts(raw, ranges[ch], probes[ch], frame.gains[ch]))
-        clipped.append(bool(raw.size) and bool(raw.min() == CODE_MIN or raw.max() == CODE_MAX))
+        low, high = frame.clip_codes[ch]
+        clipped.append(bool(raw.size) and bool(raw.min() <= low or raw.max() >= high))
     return Waveform(frame.channels, tuple(volts), time_axis(frame), frame.rate,
                     frame.triggered, tuple(clipped))

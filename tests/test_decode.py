@@ -48,3 +48,12 @@ def test_decode_uses_each_channel_range_and_probe():
 def test_decode_clipped_flag():
     f = frame([bytes([1, 254]), bytes([0, 128]), bytes([128, 255])], (0, 1, 2))
     assert decode(f).clipped == (False, True, True)
+
+
+def test_decode_clipped_at_the_frame_clip_codes():
+    f = frame([bytes([4, 251]), bytes([3, 128]), bytes([128, 252])], (0, 1, 2))
+    assert decode(f).clipped == (False, False, False)   # (0, 255): not at a limit
+    limits = ((4, 251), (3, 252), (3, 252), (0, 255))
+    f = Frame(f.data, f.channels, f.rate, f.depth, f.triggered, f.trigger_index, 0,
+              f.settings, clip_codes=limits)
+    assert decode(f).clipped == (True, True, True)
